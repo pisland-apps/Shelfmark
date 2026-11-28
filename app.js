@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.85.1';
+const APP_VERSION = '1.86.0';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -11415,6 +11415,7 @@ const SK_TOOLS = {
   pen:{ label:'Pen', min:0.5, max:12, step:0.5 },
   mk:{ label:'Marker', min:2, max:30, step:0.5 },
   hl:{ label:'Highlighter', min:8, max:60, step:1 },
+  tx:{ label:'Text', min:14, max:160, step:2 },
   er:{ label:'Eraser', min:6, max:80, step:1 }
 };
 const SK_BGS = { plain:'Plain', grid:'Grid', lined:'Lined', dot:'Dots' };
@@ -11424,7 +11425,7 @@ let sk = null;      // the open handwriting notebook, or null
 let skGlobalsOn = false;
 
 function skNewDocBlob(wide){
-  const doc = { v:1, pw: wide ? 1414 : 1000, ph: wide ? 1000 : 1414, bg:'grid', pages:[{ s:[] }] };
+  const doc = { v:1, pw: wide ? 1414 : 1000, ph: wide ? 1000 : 1414, bg:'grid', pages:[{ s:[], t:[] }] };
   return new Blob([JSON.stringify(doc)], { type:'application/json' });
 }
 // A backup is untrusted input: only well-formed numbers, colours and sizes get through, and the amount is capped.
@@ -11453,10 +11454,15 @@ function skCleanDoc(raw){
         }
         if(p.length) strokes.push({ k, c, w, p });
       }
-      d.pages.push({ s: strokes });
+      const texts = [], srcT = pg && Array.isArray(pg.t) ? pg.t.slice(0, 2000) : [];
+      for(const tx of srcT){
+        if(!tx || typeof tx.t !== 'string' || !tx.t.trim() || !Number.isFinite(tx.x) || !Number.isFinite(tx.y)) continue;
+        texts.push({ x: cl(tx.x, -100, d.pw + 100), y: cl(tx.y, -100, d.ph + 100), c: (typeof tx.c === 'string' && SK_HEX_RE.test(tx.c)) ? tx.c : '#111111', f: Number.isFinite(tx.f) ? cl(tx.f, 8, 400) : 36, t: tx.t.slice(0, 5000) });
+      }
+      d.pages.push({ s: strokes, t: texts });
     }
   }
-  if(!d.pages.length) d.pages.push({ s: [] });
+  if(!d.pages.length) d.pages.push({ s: [], t: [] });
   return d;
 }
 
@@ -11524,11 +11530,12 @@ function skPaintBg(ctx, doc, s){
   }
   ctx.restore();
 }
-function skPaintPage(ctx, doc, pi, s){
+function skPaintPage(ctx, doc, pi, s, hide){
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, doc.pw * s + 1, doc.ph * s + 1);
   skPaintBg(ctx, doc, s);
   for(const st of doc.pages[pi].s) skDrawStroke(ctx, st, s);
+  for(const tx of doc.pages[pi].t) if(tx !== hide) skDrawText(ctx, tx, s);
 }
 function skRenderToCanvas(doc, pi, widthPx){
   const s = widthPx / doc.pw, cv = document.createElement('canvas');
@@ -11585,8 +11592,8 @@ function skCfgLoad(){
   const cw = c.widths || {}, cc = c.colors || {};
   return {
     tool: Object.prototype.hasOwnProperty.call(SK_TOOLS, c.tool) ? c.tool : 'pen',
-    colors: { pen: hex(cc.pen, '#111111'), mk: hex(cc.mk, '#d6453d'), hl: hex(cc.hl, '#ffe14d') },
-    widths: { pen: num(cw.pen, 'pen', 2.5), mk: num(cw.mk, 'mk', 9), hl: num(cw.hl, 'hl', 26), er: num(cw.er, 'er', 18) },
+    colors: { pen: hex(cc.pen, '#111111'), mk: hex(cc.mk, '#d6453d'), hl: hex(cc.hl, '#ffe14d'), tx: hex(cc.tx, '#111111') },
+    widths: { pen: num(cw.pen, 'pen', 2.5), mk: num(cw.mk, 'mk', 9), hl: num(cw.hl, 'hl', 26), tx: num(cw.tx, 'tx', 36), er: num(cw.er, 'er', 18) },
     finger: c.finger === true,
     recent: Array.isArray(c.recent) ? c.recent.filter(v => typeof v === 'string' && SK_HEX_RE.test(v)).slice(0, 8) : []
   };
@@ -11611,7 +11618,7 @@ async function skOpen(id, it, c){
     id, title: it.title, doc: skCleanDoc(raw), undo: [], redo: [],
     tool: cfg.tool, colors: cfg.colors, widths: cfg.widths, finger: cfg.finger, recent: cfg.recent,
     zoom: 1, k0: 1, dirty: false, saveTimer: 0, saving: null, pageEls: [], io: null, cur: null,
-    touches: new Map(), pan: null, g: null, lastPen: -1e9, curPage: 0, rerender: 0, fling: 0, raf: 0, scroller: null, ring: null
+    edit: null, touches: new Map(), pan: null, g: null, lastPen: -1e9, curPage: 0, rerender: 0, fling: 0, raf: 0, scroller: null, ring: null
   };
   c.className = 'sk-mode';
   c.innerHTML = '<div class="sk-bar" id="skBar"></div><div class="sk-scroll" id="skScroll"><div class="sk-pages" id="skPages"></div></div><div class="sk-ring" id="skRing"></div>';
@@ -11619,6 +11626,7 @@ async function skOpen(id, it, c){
   sk.ring = document.getElementById('skRing');
   sk.pagesEl = document.getElementById('skPages');
   skRefreshBar();
+  document.getElementById('skBar').addEventListener('mousedown', e => { if(sk && sk.edit && e.target.closest && e.target.closest('button')) e.preventDefault(); });
   skAttach(sk.scroller);
   skGlobals();
   skBuildPages();
@@ -11640,6 +11648,7 @@ function skGlobals(){
 }
 function skLeave(){
   if(!sk) return Promise.resolve();
+  skCommitText();
   const p = skFlushNow();
   const s = sk;
   sk = null;
@@ -11689,7 +11698,7 @@ function skSaveState(s){
   });
   return s.saving;
 }
-function skFlushNow(){ return sk ? skSaveState(sk) : Promise.resolve(); }
+function skFlushNow(){ if(sk) skCommitText(); return sk ? skSaveState(sk) : Promise.resolve(); }
 
 // ---- toolbar ----
 function skRefreshBar(){
@@ -11705,7 +11714,7 @@ function skBarHTML(){
   const rec = s.recent.filter(c => !pal.includes(c)).slice(0, 5);
   const cfg = SK_TOOLS[t];
   const bgOpts = Object.keys(SK_BGS).map(k => `<option value="${k}"${s.doc.bg === k ? ' selected' : ''}>${SK_BGS[k]}</option>`).join('');
-  return `<div class="sk-grp">${tool('pen', '&#10002;&#xFE0E;')}${tool('mk', '&#9998;&#xFE0E;')}${tool('hl', '&#9644;&#xFE0E;')}${tool('er', '&#9003;&#xFE0E;')}</div>`
+  return `<div class="sk-grp">${tool('pen', '&#10002;&#xFE0E;')}${tool('mk', '&#9998;&#xFE0E;')}${tool('hl', '&#9644;&#xFE0E;')}${tool('tx', '<b class="sk-T">T</b>')}${tool('er', '&#9003;&#xFE0E;')}</div>`
     + (er ? '' : `<div class="sk-grp">${pal.map(sw).join('')}${rec.map(sw).join('')}<label class="sk-sw sk-custom" title="Pick any colour"><input type="color" value="${cur}" data-on-input="skColorLive" data-args-input='["$el"]' data-on-change="skColorDone" data-args-change='["$el"]' aria-label="Custom ink colour"></label></div>`)
     + `<div class="sk-grp"><input type="range" class="sk-range" min="${cfg.min}" max="${cfg.max}" step="${cfg.step}" value="${s.widths[t]}" data-on-input="skWidth" data-args-input='["$el"]' aria-label="${cfg.label} size"><span class="sk-dot" id="skDot"></span></div>`
     + `<div class="sk-grp"><button type="button" class="sk-b" id="skUndoBtn" data-on-click="skUndo" title="Undo (Ctrl+Z)" aria-label="Undo">&#8630;</button><button type="button" class="sk-b" id="skRedoBtn" data-on-click="skRedo" title="Redo (Ctrl+Y)" aria-label="Redo">&#8631;</button>`
@@ -11735,15 +11744,15 @@ function skUpdatePageNo(){
 }
 function skTool(k){
   if(!sk || !SK_TOOLS[k]) return;
-  sk.tool = k; skRefreshBar(); skCfgSave();
+  skCommitText(); sk.tool = k; skRefreshBar(); skCfgSave();
 }
 function skColor(c){
   if(!sk || sk.tool === 'er' || !SK_HEX_RE.test(c)) return;
-  sk.colors[sk.tool] = c; skRefreshBar(); skCfgSave();
+  sk.colors[sk.tool] = c; skEditStyle(); skRefreshBar(); skCfgSave();
 }
 function skColorLive(el){
   if(!sk || sk.tool === 'er' || !el || !SK_HEX_RE.test(el.value)) return;
-  sk.colors[sk.tool] = el.value; skUpdateDot();
+  sk.colors[sk.tool] = el.value; skEditStyle(); skUpdateDot();
 }
 function skColorDone(el){
   if(!sk || sk.tool === 'er' || !el || !SK_HEX_RE.test(el.value)) return;
@@ -11751,14 +11760,14 @@ function skColorDone(el){
   sk.colors[sk.tool] = c;
   const all = SK_COLORS.concat(SK_HL_COLORS);
   if(!all.includes(c)) sk.recent = [c, ...sk.recent.filter(x => x !== c)].slice(0, 8);
-  skRefreshBar(); skCfgSave();
+  skEditStyle(); skRefreshBar(); skCfgSave();
 }
 function skWidth(el){
   if(!sk || !el) return;
   const cfg = SK_TOOLS[sk.tool], v = Number(el.value);
   if(!Number.isFinite(v)) return;
   sk.widths[sk.tool] = Math.min(cfg.max, Math.max(cfg.min, v));
-  skUpdateDot(); skCfgSave();
+  skEditStyle(); skUpdateDot(); skCfgSave();
 }
 function skToggleFinger(){ if(!sk) return; sk.finger = !sk.finger; skRefreshBar(); skCfgSave(); }
 function skSetBg(el){
@@ -11769,6 +11778,7 @@ function skSetBg(el){
 // ---- pages: layout, lazy canvases ----
 function skBuildPages(){
   const s = sk;
+  skCommitText();
   if(s.io){ s.io.disconnect(); s.io = null; }
   s.pagesEl.textContent = '';
   s.pageEls = s.doc.pages.map((_, i) => {
@@ -11799,6 +11809,7 @@ function skLayout(){
   s.k0 = Math.max(200, s.scroller.clientWidth - 24) / s.doc.pw;
   const w = s.doc.pw * s.k0 * s.zoom, h = s.doc.ph * s.k0 * s.zoom;
   for(const el of s.pageEls){ el.style.width = w + 'px'; el.style.height = h + 'px'; }
+  skTextPlace();
   skUpdateDot();
 }
 function skBacking(cssW, cssH){
@@ -11818,7 +11829,7 @@ function skShowPage(el){
   let ctx = null;
   try{ ctx = cv.getContext('2d', { desynchronized: true }); }catch(e){}
   if(!ctx) ctx = cv.getContext('2d');
-  if(ctx) skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw);
+  if(ctx) skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw, s.edit ? s.edit.obj : null);
 }
 function skRerenderVisible(){
   const s = sk; if(!s) return;
@@ -11864,7 +11875,7 @@ function skZoomFit(){
 }
 
 // ---- undo / redo (a snapshot is a copy of the page -> strokes lists; strokes themselves are shared) ----
-function skSnap(){ return { pages: sk.doc.pages.map(p => ({ s: p.s.slice() })) }; }
+function skSnap(){ return { pages: sk.doc.pages.map(p => ({ s: p.s.slice(), t: p.t.slice() })) }; }
 function skPushUndo(){
   const s = sk;
   s.undo.push(skSnap());
@@ -11874,29 +11885,31 @@ function skPushUndo(){
 }
 function skRestore(snap){
   const s = sk, same = snap.pages.length === s.doc.pages.length;
-  s.doc.pages = snap.pages.map(p => ({ s: p.s.slice() }));
+  s.doc.pages = snap.pages.map(p => ({ s: p.s.slice(), t: p.t.slice() }));
   if(same) skRerenderVisible(); else skBuildPages();
   skSyncBtns(); skUpdatePageNo(); skDirty();
 }
-function skUndo(){ const s = sk; if(!s || s.cur || !s.undo.length) return; s.redo.push(skSnap()); skRestore(s.undo.pop()); }
-function skRedo(){ const s = sk; if(!s || s.cur || !s.redo.length) return; s.undo.push(skSnap()); skRestore(s.redo.pop()); }
+function skUndo(){ const s = sk; if(!s || s.cur) return; skCommitText(); if(!s.undo.length) return; s.redo.push(skSnap()); skRestore(s.undo.pop()); }
+function skRedo(){ const s = sk; if(!s || s.cur) return; skCommitText(); if(!s.redo.length) return; s.undo.push(skSnap()); skRestore(s.redo.pop()); }
 function skAddPage(){
   const s = sk; if(!s || s.cur) return;
+  skCommitText();
   if(s.doc.pages.length >= SK_MAX_PAGES){ alert('This notebook already has ' + SK_MAX_PAGES + ' pages.'); return; }
   skPushUndo();
   const at = s.curPage + 1;
-  s.doc.pages.splice(at, 0, { s: [] });
+  s.doc.pages.splice(at, 0, { s: [], t: [] });
   s.curPage = at;
   skBuildPages(); skDirty();
   const el = s.pageEls[at]; if(el) s.scroller.scrollTop = el.offsetTop - 8;
 }
 function skDelPage(){
   const s = sk; if(!s || s.cur) return;
+  skCommitText();
   const n = s.doc.pages.length, at = s.curPage;
   const msg = n === 1 ? 'Clear everything on this page? (Undo brings it back.)' : 'Delete page ' + (at + 1) + '? (Undo brings it back.)';
   if(!confirm(msg)) return;
   skPushUndo();
-  if(n === 1) s.doc.pages[0].s = []; else s.doc.pages.splice(at, 1);
+  if(n === 1){ s.doc.pages[0].s = []; s.doc.pages[0].t = []; } else s.doc.pages.splice(at, 1);
   if(s.curPage >= s.doc.pages.length) s.curPage = s.doc.pages.length - 1;
   skBuildPages(); skDirty();
 }
@@ -11918,6 +11931,8 @@ function skAttach(sc){
 }
 function skDown(e){
   const s = sk; if(!s) return;
+  if(e.target && e.target.closest && e.target.closest('.sk-tx')) return;   // typing / placing the caret in a text box
+  if(s.edit) skCommitText();                                                // a tap anywhere else finishes the text
   const pt = e.pointerType || 'mouse';
   if(pt === 'pen') s.lastPen = e.timeStamp;
   if(pt === 'touch'){
@@ -11941,6 +11956,7 @@ function skMove(e){
   if(cur && cur.pid === e.pointerId){
     e.preventDefault();
     if(cur.erase) skEraseAt(cur, e);
+    else if(cur.text) skTextMove(cur, e);
     else { skAddPts(cur, e); skScheduleLive(cur); }
     return;
   }
@@ -11963,6 +11979,12 @@ function skBegin(e){
   e.preventDefault();
   try{ s.scroller.setPointerCapture(e.pointerId); }catch(err){}
   const erase = s.tool === 'er' || ((pt === 'pen' || pt === 'mouse') && (e.buttons & 34) !== 0);   // pen side button / eraser end / right click
+  if(!erase && s.tool === 'tx'){   // Text tool: tap = new text / edit the text under the pen, drag = move that text
+    const r = pageEl.getBoundingClientRect(), k = s.doc.pw / r.width, pi = Number(pageEl.dataset.i);
+    const x = (e.clientX - r.left) * k, y = (e.clientY - r.top) * k;
+    s.cur = { pid: e.pointerId, pt, pi, el: pageEl, erase: false, text: true, hit: skTextAt(pi, x, y), obj: null, cx: e.clientX, cy: e.clientY, x0: x, y0: y, moved: false, raf: 0, snap: null };
+    return;
+  }
   const cur = { pid: e.pointerId, pt, pi: Number(pageEl.dataset.i), el: pageEl, cv, erase, stroke: null, snap: null, ctx: null, raf: 0, undoDone: false, removedAny: false, lx: null, ly: null, bb: null };
   s.cur = cur;
   if(erase){
@@ -12016,6 +12038,11 @@ function skEnd(cur){
   cancelAnimationFrame(cur.raf); cur.raf = 0;
   skHideRing();
   try{ s.scroller.releasePointerCapture(cur.pid); }catch(err){}
+  if(cur.text){
+    if(cur.moved){ skRenderPageNow(cur.pi); skDirty(); }
+    else skTextEdit(cur.pi, cur.hit, cur.x0, cur.y0);
+    return;
+  }
   if(cur.erase){
     if(cur.removedAny){ skRenderPageNow(cur.pi); skDirty(); }
     return;
@@ -12042,14 +12069,21 @@ function skRenderPageNow(pi){
   const s = sk, el = s && s.pageEls[pi], cv = el && el.firstElementChild;
   if(!cv) return;
   const ctx = cv.getContext('2d');
-  skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw);
+  skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw, s.edit ? s.edit.obj : null);
 }
 function skHideRing(){ if(sk && sk.ring) sk.ring.style.display = 'none'; }
 function skEraseAt(cur, e){
   const s = sk, rect = cur.el.getBoundingClientRect(), k = s.doc.pw / rect.width, r = s.widths.er / 2;
   const strokes = s.doc.pages[cur.pi].s;
+  const texts = s.doc.pages[cur.pi].t;
   let removed = false;
   const test = (x, y) => {
+    for(let i = texts.length - 1; i >= 0; i--){
+      if(skTextHit(texts[i], x, y, r)){
+        if(!cur.undoDone){ skPushUndo(); cur.undoDone = true; }
+        texts.splice(i, 1); removed = true;
+      }
+    }
     for(let i = strokes.length - 1; i >= 0; i--){
       if(skHit(strokes[i], x, y, r)){
         if(!cur.undoDone){ skPushUndo(); cur.undoDone = true; }
@@ -12081,11 +12115,12 @@ function skEraseAt(cur, e){
 // ---- fingers: scroll, pan, pinch-zoom ----
 function skTouchDown(e){
   const s = sk;
+  e.preventDefault();   // no synthetic mouse events after a tap: they would take the focus away from a text box that tap just opened
   try{ s.scroller.setPointerCapture(e.pointerId); }catch(err){}
   s.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
   cancelAnimationFrame(s.fling);
   s.g = null;
-  s.pan = (!s.finger && s.touches.size === 1) ? { x: e.clientX, y: e.clientY, t: e.timeStamp, vx: 0, vy: 0 } : null;
+  s.pan = (!s.finger && s.touches.size === 1) ? { x: e.clientX, y: e.clientY, t: e.timeStamp, vx: 0, vy: 0, x0: e.clientX, y0: e.clientY, t0: e.timeStamp, moved: false } : null;
 }
 function skTouchMove(e){
   const s = sk, sc = s.scroller, t = s.touches.get(e.pointerId);
@@ -12096,6 +12131,7 @@ function skTouchMove(e){
     sc.scrollLeft -= dx; sc.scrollTop -= dy;
     if(dt > 0){ s.pan.vx = 0.7 * s.pan.vx + 0.3 * (dx / dt); s.pan.vy = 0.7 * s.pan.vy + 0.3 * (dy / dt); }
     s.pan.t = e.timeStamp;
+    if(!s.pan.moved && Math.hypot(e.clientX - s.pan.x0, e.clientY - s.pan.y0) > 8) s.pan.moved = true;
   } else if(s.touches.size === 2){
     const [a, b] = Array.from(s.touches.values());
     const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
@@ -12112,11 +12148,12 @@ function skTouchUp(e){
   try{ s.scroller.releasePointerCapture(e.pointerId); }catch(err){}
   s.g = null;
   if(s.touches.size === 0){
-    if(s.pan && e.type === 'pointerup' && Math.hypot(s.pan.vx, s.pan.vy) > 0.15) skFling(s.pan.vx, s.pan.vy);
+    if(s.pan && s.tool === 'tx' && !s.pan.moved && e.type === 'pointerup' && e.timeStamp - s.pan.t0 < 500) skTextTapAt(e.clientX, e.clientY);
+    else if(s.pan && e.type === 'pointerup' && Math.hypot(s.pan.vx, s.pan.vy) > 0.15) skFling(s.pan.vx, s.pan.vy);
     s.pan = null;
   } else if(s.touches.size === 1 && !s.finger){
     const t = Array.from(s.touches.values())[0];
-    s.pan = { x: t.x, y: t.y, t: e.timeStamp, vx: 0, vy: 0 };
+    s.pan = { x: t.x, y: t.y, t: e.timeStamp, vx: 0, vy: 0, x0: t.x, y0: t.y, t0: e.timeStamp, moved: true };
   }
 }
 function skFling(vx, vy){
@@ -12132,9 +12169,127 @@ function skFling(vx, vy){
   s.fling = requestAnimationFrame(step);
 }
 
+// ---- typed text (keyboard) ----
+// A text is { x, y, c, f, t }: top-left in page units, colour, font size (page units), the text (\n = new line).
+// Texts are never edited in place (undo snapshots share them): a change stores a new object.
+const SK_FONT = 'system-ui, "Noto Sans", "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif';
+let skMeasureCtx;
+function skTextSize(tx){
+  const lines = tx.t.split('\n'); let w = 0;
+  if(skMeasureCtx === undefined){ try{ skMeasureCtx = document.createElement('canvas').getContext('2d') || null; }catch(e){ skMeasureCtx = null; } }
+  for(const ln of lines){
+    let lw = ln.length * tx.f * 0.6;    // rough guess when there is no canvas to measure with
+    if(skMeasureCtx){ try{ skMeasureCtx.font = tx.f + 'px ' + SK_FONT; const m = skMeasureCtx.measureText(ln); if(m && Number.isFinite(m.width)) lw = m.width; }catch(e){} }
+    if(lw > w) w = lw;
+  }
+  return { w, h: lines.length * tx.f * 1.3 };
+}
+function skDrawText(ctx, tx, s){
+  ctx.save();
+  ctx.fillStyle = tx.c; ctx.font = (tx.f * s) + 'px ' + SK_FONT; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  const lines = tx.t.split('\n');
+  for(let i = 0; i < lines.length; i++) ctx.fillText(lines[i], tx.x * s, (tx.y + tx.f * (0.65 + 1.3 * i)) * s);
+  ctx.restore();
+}
+function skTextHit(tx, x, y, r){
+  const z = skTextSize(tx), pad = 6 + (r || 0);
+  return x >= tx.x - pad && x <= tx.x + z.w + pad && y >= tx.y - pad && y <= tx.y + z.h + pad;
+}
+function skTextAt(pi, x, y){
+  const arr = sk.doc.pages[pi].t;
+  for(let i = arr.length - 1; i >= 0; i--) if(skTextHit(arr[i], x, y, 0)) return arr[i];
+  return null;
+}
+function skTextPlace(){
+  const s = sk, e = s && s.edit; if(!e) return;
+  const el = s.pageEls[e.pi]; if(!el) return;
+  const k = (parseFloat(el.style.width) || el.clientWidth || 1) / s.doc.pw, ta = e.ta;
+  const z = skTextSize({ t: ta.value || ' ', f: e.f }), n = ta.value.split('\n').length;
+  ta.style.left = (e.x * k) + 'px'; ta.style.top = (e.y * k) + 'px';
+  ta.style.fontSize = (e.f * k) + 'px'; ta.style.color = e.c;
+  ta.style.width = (Math.max(e.f * 2, z.w + e.f) * k) + 'px';
+  ta.style.height = ((n * 1.3 * e.f + 2) * k) + 'px';
+}
+function skEditStyle(){   // colour / size changed while a text is open: it follows
+  const e = sk && sk.edit;
+  if(!e || sk.tool !== 'tx') return;
+  e.c = sk.colors.tx; e.f = sk.widths.tx; skTextPlace();
+}
+function skTextEdit(pi, obj, x, y){
+  const s = sk; skCommitText();
+  const el = s.pageEls[pi]; if(!el) return;
+  if(obj){ s.colors.tx = obj.c; s.widths.tx = obj.f; skRefreshBar(); }
+  const f = obj ? obj.f : s.widths.tx;
+  const ta = document.createElement('textarea');
+  ta.className = 'sk-tx'; ta.wrap = 'off'; ta.spellcheck = false; ta.rows = 1; ta.value = obj ? obj.t : '';
+  ta.setAttribute('aria-label', 'Type your text. Escape or Ctrl+Enter when done.');
+  s.edit = { pi, obj, x: obj ? obj.x : x, y: obj ? obj.y : y - 0.65 * f, c: obj ? obj.c : s.colors.tx, f, ta };
+  if(obj) skRenderPageNow(pi);   // the page draws everything except the text being edited
+  el.appendChild(ta);
+  skTextPlace();
+  ta.addEventListener('input', skTextPlace);
+  ta.addEventListener('keydown', ev => {
+    ev.stopPropagation();
+    if(ev.key === 'Escape' || (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey))){ ev.preventDefault(); skCommitText(); }
+  });
+  const born = performance.now();
+  ta.addEventListener('blur', ev => {
+    const rt = ev.relatedTarget;
+    if(performance.now() - born < 400){ setTimeout(() => { if(sk && sk.edit && sk.edit.ta === ta) ta.focus(); }, 0); return; }   // the tap that opened it is still finishing
+    if(rt && rt.closest && rt.closest('#skBar')) return;   // a colour / size control: keep the text open so it can follow
+    setTimeout(() => { if(sk && sk.edit && sk.edit.ta === ta) skCommitText(); }, 0);
+  });
+  ta.focus();
+}
+function skCommitText(){
+  const s = sk, e = s && s.edit; if(!e) return;
+  s.edit = null;
+  const val = e.ta.value.replace(/\s+$/, '');
+  e.ta.remove();
+  const page = s.doc.pages[e.pi], arr = page && page.t; if(!arr) return;
+  let changed = false;
+  if(e.obj){
+    const i = arr.indexOf(e.obj);
+    if(i >= 0){
+      if(!val){ skPushUndo(); arr.splice(i, 1); changed = true; }
+      else if(val !== e.obj.t || e.c !== e.obj.c || e.f !== e.obj.f){ skPushUndo(); arr[i] = { x: e.obj.x, y: e.obj.y, c: e.c, f: e.f, t: val.slice(0, 5000) }; changed = true; }
+    }
+  } else if(val){
+    skPushUndo(); arr.push({ x: e.x, y: e.y, c: e.c, f: e.f, t: val.slice(0, 5000) }); changed = true;
+  }
+  skRenderPageNow(e.pi);
+  if(changed) skDirty();
+}
+function skTextTapAt(cx, cy){   // a finger tap with the Text tool
+  const s = sk; if(!s) return;
+  for(let i = 0; i < s.pageEls.length; i++){
+    const r = s.pageEls[i].getBoundingClientRect();
+    if(cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom){
+      const k = s.doc.pw / r.width, x = (cx - r.left) * k, y = (cy - r.top) * k;
+      skTextEdit(i, skTextAt(i, x, y), x, y);
+      return;
+    }
+  }
+}
+function skTextMove(cur, e){   // dragging an existing text moves it; a tap (no drag) edits it
+  const s = sk; if(!cur.hit) return;
+  if(!cur.moved){
+    if(Math.hypot(e.clientX - cur.cx, e.clientY - cur.cy) < 8) return;
+    cur.moved = true; skPushUndo();
+    const arr = s.doc.pages[cur.pi].t, i = arr.indexOf(cur.hit);
+    cur.obj = Object.assign({}, cur.hit);
+    if(i >= 0) arr[i] = cur.obj;
+  }
+  const k = s.doc.pw / cur.el.getBoundingClientRect().width;
+  cur.obj.x = cur.hit.x + (e.clientX - cur.cx) * k;
+  cur.obj.y = cur.hit.y + (e.clientY - cur.cy) * k;
+  if(!cur.raf) cur.raf = requestAnimationFrame(() => { cur.raf = 0; if(sk) skRenderPageNow(cur.pi); });
+}
+
 // ---- export ----
 async function skExportPng(){
   const s = sk; if(!s) return;
+  skCommitText();
   const pi = s.curPage, doc = s.doc, title = s.title;
   const cv = skRenderToCanvas(doc, pi, 2000);
   const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
@@ -12144,6 +12299,7 @@ async function skExportPng(){
 }
 async function skExportPdf(){
   const s = sk; if(!s) return;
+  skCommitText();
   const doc = s.doc, title = s.title;
   skStatus('Making PDF\u2026');
   try{
