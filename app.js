@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.88.0';
+const APP_VERSION = '1.88.1';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -10888,7 +10888,7 @@ if('serviceWorker' in navigator){
 // app keeps an encrypted mirror so list/search/tags/backlinks keep working;
 // the files on disk are ordinary plain text. Chromium browsers only.
 const EXT_SUPPORTED = typeof window.showDirectoryPicker === 'function';
-let extRoot = null, extRootName = '', extSyncing = false;
+let extRoot = null, extRootName = '', extSyncing = false, extSyncStart = 0;
 // v1.77.0: more than one linked folder. extRoot / extRootName stay the FIRST ("main") folder exactly as before (items
 // from it carry no extRoot field); every further folder is an entry of extMore ({id, name, handle}) and its items
 // carry extRoot = that id. Category for items of a further folder is "<folder name> / <subfolder>".
@@ -11234,7 +11234,7 @@ async function extIsGone(path, rootId){
 }
 // One folder (v1.77.0: the body of the old extSync). Only items that belong to this folder are looked at.
 async function extSyncRoot(root, interactive){
-  const n = { added:0, updated:0, moved:0, adopted:0, unlinked:0, removed:0 };
+  const n = { added:0, updated:0, moved:0, adopted:0, unlinked:0, removed:0 }, addedNames = [];
   const rootTag = root.id === 'main' ? null : root.id, tagFld = rootTag ? { extRoot: rootTag } : {};
   let total = 0;
   try{
@@ -11298,7 +11298,7 @@ async function extSyncRoot(root, interactive){
         title, category: extCatOf(root, f.path), type:'markdown', mime:'text/markdown',
         content: f.text, addedAt: f.file.lastModified, updatedAt: f.file.lastModified, progress: null,
         extPath: f.path, extMtime: f.file.lastModified, ...tagFld
-      }); n.added++;
+      }); n.added++; addedNames.push(f.path);
     }
     // ---- PDFs in the folder (v1.74.0): shown on the shelf, refreshed when the file changes, never matched by text ----
     const pdfFresh = [];
@@ -11330,7 +11330,7 @@ async function extSyncRoot(root, interactive){
         title: extTitleOf(f.path), category: extCatOf(root, f.path), type:'pdf', mime:'application/pdf',
         content: f.file, addedAt: f.file.lastModified, updatedAt: f.file.lastModified, progress: null,
         extPath: f.path, extMtime: f.file.lastModified, extSize: sz, ...tagFld
-      }); n.added++;
+      }); n.added++; addedNames.push(f.path);
     }
     // Still missing and confirmed gone: keep the note, drop the link.
     const goneMetas = [];
@@ -11367,7 +11367,7 @@ async function extSyncRoot(root, interactive){
       if(n.adopted) extra.push(`${n.adopted} matched to existing notes`);
       if(n.unlinked) extra.push(`${n.unlinked} unlinked (file no longer on disk, item kept)`);
       if(n.removed) extra.push(`${n.removed} removed (file deleted in the folder)`);
-      return `Notes folder \"${root.name}\": ${n.added} added, ${n.updated} updated${extra.length ? ', '+extra.join(', ') : ''}, ${total} notes and ${pdfFiles.length} PDFs in total.`;
+      return `Notes folder \"${root.name}\": ${n.added} added, ${n.updated} updated${extra.length ? ', '+extra.join(', ') : ''}, ${total} notes and ${pdfFiles.length} PDFs in total.${addedNames.length ? '\n\nAdded: ' + addedNames.slice(0, 6).join(', ') + (addedNames.length > 6 ? ', \u2026' : '') : ''}`;
     }
   }catch(e){ if(interactive) return `Notes folder \"${root.name}\": sync failed: ${e.message}`; }
   return null;
@@ -11375,15 +11375,22 @@ async function extSyncRoot(root, interactive){
 // All linked folders, one after the other. Permission is asked for every folder first, while the tap that started
 // the sync is still fresh (a browser may refuse a later prompt); a folder that is not allowed is skipped, not unlinked.
 async function extSync(interactive){
-  if(!cryptoKey || extSyncing) return;
-  const roots = extAllRoots(); if(!roots.length) return;
+  if(!cryptoKey) return;
+  // v1.88.1: a manual sync must always say something. Before, a click while a background sync was still running (or had
+  // never come back) did nothing at all, and a sync stuck for good blocked every later one until the app was reloaded.
+  if(extSyncing){
+    if(Date.now() - extSyncStart > 90000) extSyncing = false;
+    else { if(interactive) alert('A notes-folder sync is already running. Wait a moment, then try again.'); return; }
+  }
+  const roots = extAllRoots();
+  if(!roots.length){ if(interactive) alert('No notes folder is linked yet. Use "Change notes folder\u2026" (Ctrl+K) to pick one.'); return; }
   const ready = [], msgs = [];
   for(const root of roots){
     let ok = false; try{ ok = await extPerm(interactive, root.handle); }catch(e){}
     if(ok) ready.push(root); else if(interactive) msgs.push(`Notes folder \"${root.name}\": permission was not granted, skipped. Run Sync again to allow it.`);
   }
   if(!ready.length){ if(interactive && msgs.length) alert(msgs.join('\n\n')); return; }
-  extSyncing = true;
+  extSyncing = true; extSyncStart = Date.now();
   try{
     for(const root of ready){ const m = await extSyncRoot(root, interactive); if(m) msgs.push(m); }
   } finally { extSyncing = false; }
