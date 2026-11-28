@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.86.0';
+const APP_VERSION = '1.87.0';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -11416,6 +11416,7 @@ const SK_TOOLS = {
   mk:{ label:'Marker', min:2, max:30, step:0.5 },
   hl:{ label:'Highlighter', min:8, max:60, step:1 },
   tx:{ label:'Text', min:14, max:160, step:2 },
+  im:{ label:'Image', min:1, max:1, step:1 },
   er:{ label:'Eraser', min:6, max:80, step:1 }
 };
 const SK_BGS = { plain:'Plain', grid:'Grid', lined:'Lined', dot:'Dots' };
@@ -11425,15 +11426,24 @@ let sk = null;      // the open handwriting notebook, or null
 let skGlobalsOn = false;
 
 function skNewDocBlob(wide){
-  const doc = { v:1, pw: wide ? 1414 : 1000, ph: wide ? 1000 : 1414, bg:'grid', pages:[{ s:[], t:[] }] };
+  const doc = { v:1, pw: wide ? 1414 : 1000, ph: wide ? 1000 : 1414, bg:'grid', imgs:{}, pages:[{ s:[], t:[], i:[] }] };
   return new Blob([JSON.stringify(doc)], { type:'application/json' });
 }
 // A backup is untrusted input: only well-formed numbers, colours and sizes get through, and the amount is capped.
 function skCleanDoc(raw){
-  const d = { v:1, pw:1000, ph:1414, bg:'grid', pages:[] };
+  const d = { v:1, pw:1000, ph:1414, bg:'grid', imgs:{}, pages:[] };
   if(raw && typeof raw === 'object'){
     if(raw.pw === 1414 && raw.ph === 1000){ d.pw = 1414; d.ph = 1000; }
     if(typeof raw.bg === 'string' && Object.prototype.hasOwnProperty.call(SK_BGS, raw.bg)) d.bg = raw.bg;
+    if(raw.imgs && typeof raw.imgs === 'object' && !Array.isArray(raw.imgs)){   // only real JPEG / PNG / WebP data, never SVG or anything with script
+      let n = 0;
+      for(const id of Object.keys(raw.imgs)){
+        const u = raw.imgs[id];
+        if(n >= 200) break;
+        if(!/^[a-z0-9]{6,40}$/i.test(id) || typeof u !== 'string' || u.length > 12e6 || !SK_IMG_RE.test(u)) continue;
+        d.imgs[id] = u; n++;
+      }
+    }
     const pages = Array.isArray(raw.pages) ? raw.pages.slice(0, SK_MAX_PAGES) : [];
     let budget = SK_MAX_POINTS;
     const cl = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -11459,10 +11469,16 @@ function skCleanDoc(raw){
         if(!tx || typeof tx.t !== 'string' || !tx.t.trim() || !Number.isFinite(tx.x) || !Number.isFinite(tx.y)) continue;
         texts.push({ x: cl(tx.x, -100, d.pw + 100), y: cl(tx.y, -100, d.ph + 100), c: (typeof tx.c === 'string' && SK_HEX_RE.test(tx.c)) ? tx.c : '#111111', f: Number.isFinite(tx.f) ? cl(tx.f, 8, 400) : 36, t: tx.t.slice(0, 5000) });
       }
-      d.pages.push({ s: strokes, t: texts });
+      const pics = [], srcI = pg && Array.isArray(pg.i) ? pg.i.slice(0, 100) : [];
+      for(const m of srcI){
+        if(!m || typeof m.id !== 'string' || !Object.prototype.hasOwnProperty.call(d.imgs, m.id)) continue;
+        if(![m.x, m.y, m.w, m.h].every(Number.isFinite)) continue;
+        pics.push({ id: m.id, x: cl(m.x, -2000, d.pw * 3), y: cl(m.y, -2000, d.ph * 3), w: cl(m.w, 10, d.pw * 3), h: cl(m.h, 10, d.pw * 3) });
+      }
+      d.pages.push({ s: strokes, t: texts, i: pics });
     }
   }
-  if(!d.pages.length) d.pages.push({ s: [], t: [] });
+  if(!d.pages.length) d.pages.push({ s: [], t: [], i: [] });
   return d;
 }
 
@@ -11530,12 +11546,14 @@ function skPaintBg(ctx, doc, s){
   }
   ctx.restore();
 }
-function skPaintPage(ctx, doc, pi, s, hide){
+function skPaintPage(ctx, doc, pi, s, hide, sel){
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, doc.pw * s + 1, doc.ph * s + 1);
   skPaintBg(ctx, doc, s);
+  skDrawImgs(ctx, doc, pi, s);
   for(const st of doc.pages[pi].s) skDrawStroke(ctx, st, s);
   for(const tx of doc.pages[pi].t) if(tx !== hide) skDrawText(ctx, tx, s);
+  if(sel) skDrawSel(ctx, sel, s);
 }
 function skRenderToCanvas(doc, pi, widthPx){
   const s = widthPx / doc.pw, cv = document.createElement('canvas');
@@ -11556,7 +11574,11 @@ function skThumb(doc){
 async function skThumbFromBlob(blob){
   let raw = null;
   try{ raw = JSON.parse(await blob.text()); }catch(e){ return ''; }
-  return skThumb(skCleanDoc(raw));
+  const doc = skCleanDoc(raw);
+  try{ await skPreloadPage(doc, 0); }catch(e){}
+  const url = skThumb(doc);
+  skForget(doc);
+  return url;
 }
 
 // ---- eraser geometry ----
@@ -11591,7 +11613,7 @@ function skCfgLoad(){
   const num = (v, t, d) => Number.isFinite(v) ? Math.min(SK_TOOLS[t].max, Math.max(SK_TOOLS[t].min, v)) : d;
   const cw = c.widths || {}, cc = c.colors || {};
   return {
-    tool: Object.prototype.hasOwnProperty.call(SK_TOOLS, c.tool) ? c.tool : 'pen',
+    tool: (c.tool !== 'im' && Object.prototype.hasOwnProperty.call(SK_TOOLS, c.tool)) ? c.tool : 'pen',
     colors: { pen: hex(cc.pen, '#111111'), mk: hex(cc.mk, '#d6453d'), hl: hex(cc.hl, '#ffe14d'), tx: hex(cc.tx, '#111111') },
     widths: { pen: num(cw.pen, 'pen', 2.5), mk: num(cw.mk, 'mk', 9), hl: num(cw.hl, 'hl', 26), tx: num(cw.tx, 'tx', 36), er: num(cw.er, 'er', 18) },
     finger: c.finger === true,
@@ -11618,10 +11640,10 @@ async function skOpen(id, it, c){
     id, title: it.title, doc: skCleanDoc(raw), undo: [], redo: [],
     tool: cfg.tool, colors: cfg.colors, widths: cfg.widths, finger: cfg.finger, recent: cfg.recent,
     zoom: 1, k0: 1, dirty: false, saveTimer: 0, saving: null, pageEls: [], io: null, cur: null,
-    edit: null, touches: new Map(), pan: null, g: null, lastPen: -1e9, curPage: 0, rerender: 0, fling: 0, raf: 0, scroller: null, ring: null
+    edit: null, selImg: null, selPi: -1, touches: new Map(), pan: null, g: null, lastPen: -1e9, curPage: 0, rerender: 0, fling: 0, raf: 0, scroller: null, ring: null
   };
   c.className = 'sk-mode';
-  c.innerHTML = '<div class="sk-bar" id="skBar"></div><div class="sk-scroll" id="skScroll"><div class="sk-pages" id="skPages"></div></div><div class="sk-ring" id="skRing"></div>';
+  c.innerHTML = '<div class="sk-bar" id="skBar"></div><div class="sk-scroll" id="skScroll"><div class="sk-pages" id="skPages"></div></div><div class="sk-ring" id="skRing"></div><input type="file" id="skFileCam" accept="image/*" capture="environment" hidden data-on-change="skImgFiles" data-args-change=\'["$el"]\'><input type="file" id="skFilePick" accept="image/*" multiple hidden data-on-change="skImgFiles" data-args-change=\'["$el"]\'>';
   sk.scroller = document.getElementById('skScroll');
   sk.ring = document.getElementById('skRing');
   sk.pagesEl = document.getElementById('skPages');
@@ -11638,9 +11660,11 @@ function skGlobals(){
   document.addEventListener('visibilitychange', () => { if(document.hidden && sk) skFlushNow(); });
   window.addEventListener('pagehide', () => { if(sk) skFlushNow(); });
   document.addEventListener('keydown', e => {
-    if(!sk || !(e.ctrlKey || e.metaKey)) return;
+    if(!sk) return;
     const tg = e.target, tag = tg && tg.tagName;
     if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if((e.key === 'Delete' || e.key === 'Backspace') && sk.tool === 'im' && sk.selImg && !e.ctrlKey && !e.metaKey){ e.preventDefault(); skDelImg(); return; }
+    if(!(e.ctrlKey || e.metaKey)) return;
     const k = (e.key || '').toLowerCase();
     if(k === 'z' && !e.shiftKey){ e.preventDefault(); skUndo(); }
     else if(k === 'y' || (k === 'z' && e.shiftKey)){ e.preventDefault(); skRedo(); }
@@ -11657,6 +11681,7 @@ function skLeave(){
   if(s.cur) cancelAnimationFrame(s.cur.raf);
   if(s.io) s.io.disconnect();
   for(const el of s.pageEls){ const cv = el.firstElementChild; if(cv){ cv.width = cv.height = 0; } }
+  for(const id of Object.keys(s.doc.imgs)) skImgCache.delete(id);
   // the last settings change may still be waiting for its timer
   prefs.skCfg = { tool: s.tool, colors: { ...s.colors }, widths: { ...s.widths }, finger: s.finger, recent: s.recent.slice(0, 8) };
   try{ putPrefs(prefs).catch(() => {}); }catch(e){}
@@ -11683,7 +11708,7 @@ function skSaveState(s){
   const id = s.id, doc = s.doc;
   s.saving = (s.saving || Promise.resolve()).then(async () => {
     try{
-      const blob = new Blob([JSON.stringify(doc)], { type:'application/json' });
+      const blob = new Blob([skSerialize(doc)], { type:'application/json' });
       await putContentOnly(id, 'sketch', blob);
       const now = Date.now(), thumb = skThumb(doc);
       await putMetaOnly(id, thumb ? { updatedAt: now, thumb, thumbAt: now, thumbFail: null } : { updatedAt: now });
@@ -11706,7 +11731,7 @@ function skRefreshBar(){
   if(bar){ bar.innerHTML = skBarHTML(); skUpdateDot(); skUpdatePageNo(); skSyncBtns(); }
 }
 function skBarHTML(){
-  const s = sk, t = s.tool, er = t === 'er';
+  const s = sk, t = s.tool, er = t === 'er' || t === 'im';
   const tool = (k, ic) => `<button type="button" class="sk-b${t === k ? ' on' : ''}" data-on-click="skTool" data-arg-click="${k}" title="${SK_TOOLS[k].label}" aria-label="${SK_TOOLS[k].label}">${ic}<small>${SK_TOOLS[k].label}</small></button>`;
   const cur = er ? '#999999' : s.colors[t];
   const pal = t === 'hl' ? SK_HL_COLORS : SK_COLORS;
@@ -11714,9 +11739,12 @@ function skBarHTML(){
   const rec = s.recent.filter(c => !pal.includes(c)).slice(0, 5);
   const cfg = SK_TOOLS[t];
   const bgOpts = Object.keys(SK_BGS).map(k => `<option value="${k}"${s.doc.bg === k ? ' selected' : ''}>${SK_BGS[k]}</option>`).join('');
-  return `<div class="sk-grp">${tool('pen', '&#10002;&#xFE0E;')}${tool('mk', '&#9998;&#xFE0E;')}${tool('hl', '&#9644;&#xFE0E;')}${tool('tx', '<b class="sk-T">T</b>')}${tool('er', '&#9003;&#xFE0E;')}</div>`
+  return `<div class="sk-grp">${tool('pen', '&#10002;&#xFE0E;')}${tool('mk', '&#9998;&#xFE0E;')}${tool('hl', '&#9644;&#xFE0E;')}${tool('tx', '<b class="sk-T">T</b>')}${tool('im', '&#10021;&#xFE0E;')}${tool('er', '&#9003;&#xFE0E;')}</div>`
+    + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skPickCamera" title="Take a photo and put it on the page" aria-label="Camera">&#128247;&#xFE0E;<small>Camera</small></button><button type="button" class="sk-b" data-on-click="skPickGallery" title="Put a photo from your gallery on the page" aria-label="Photo">&#128444;&#xFE0E;<small>Photo</small></button>`
+    + (t === 'im' ? `<button type="button" class="sk-b" data-on-click="skRotateImg" title="Turn the selected picture 90 degrees">&#10227;&#xFE0E;<small>Turn</small></button><button type="button" class="sk-b" data-on-click="skFitImg" title="Make the selected picture fill the page width">&#8644;&#xFE0E;<small>Fit</small></button><button type="button" class="sk-b" data-on-click="skDelImg" title="Delete the selected picture (Delete key)">&#128465;&#xFE0E;<small>Delete</small></button>` : '')
+    + `</div>`
     + (er ? '' : `<div class="sk-grp">${pal.map(sw).join('')}${rec.map(sw).join('')}<label class="sk-sw sk-custom" title="Pick any colour"><input type="color" value="${cur}" data-on-input="skColorLive" data-args-input='["$el"]' data-on-change="skColorDone" data-args-change='["$el"]' aria-label="Custom ink colour"></label></div>`)
-    + `<div class="sk-grp"><input type="range" class="sk-range" min="${cfg.min}" max="${cfg.max}" step="${cfg.step}" value="${s.widths[t]}" data-on-input="skWidth" data-args-input='["$el"]' aria-label="${cfg.label} size"><span class="sk-dot" id="skDot"></span></div>`
+    + (t === 'im' ? '' : `<div class="sk-grp"><input type="range" class="sk-range" min="${cfg.min}" max="${cfg.max}" step="${cfg.step}" value="${s.widths[t]}" data-on-input="skWidth" data-args-input='["$el"]' aria-label="${cfg.label} size"><span class="sk-dot" id="skDot"></span></div>`)
     + `<div class="sk-grp"><button type="button" class="sk-b" id="skUndoBtn" data-on-click="skUndo" title="Undo (Ctrl+Z)" aria-label="Undo">&#8630;</button><button type="button" class="sk-b" id="skRedoBtn" data-on-click="skRedo" title="Redo (Ctrl+Y)" aria-label="Redo">&#8631;</button>`
     + `<button type="button" class="sk-b${s.finger ? ' on' : ''}" data-on-click="skToggleFinger" title="Off: only the pen writes and a finger scrolls. On: a finger writes too (two fingers scroll and zoom)">&#9757;&#xFE0E;<small>${s.finger ? 'Finger writes' : 'Finger scrolls'}</small></button></div>`
     + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skAddPage" title="Add a page after this one" aria-label="Add page">+<small>Page</small></button><span class="sk-pageno" id="skPageNo"></span><button type="button" class="sk-b" data-on-click="skDelPage" title="Delete this page" aria-label="Delete page">&#128465;&#xFE0E;<small>Page</small></button>`
@@ -11744,7 +11772,8 @@ function skUpdatePageNo(){
 }
 function skTool(k){
   if(!sk || !SK_TOOLS[k]) return;
-  skCommitText(); sk.tool = k; skRefreshBar(); skCfgSave();
+  skCommitText(); if(k !== 'im' && sk.selImg) skSelect(null, -1); sk.tool = k; skRefreshBar(); skCfgSave();
+  if(k === 'im' && sk.selImg) skRenderPageNow(sk.selPi);
 }
 function skColor(c){
   if(!sk || sk.tool === 'er' || !SK_HEX_RE.test(c)) return;
@@ -11779,6 +11808,7 @@ function skSetBg(el){
 function skBuildPages(){
   const s = sk;
   skCommitText();
+  s.selImg = null; s.selPi = -1;
   if(s.io){ s.io.disconnect(); s.io = null; }
   s.pagesEl.textContent = '';
   s.pageEls = s.doc.pages.map((_, i) => {
@@ -11829,7 +11859,7 @@ function skShowPage(el){
   let ctx = null;
   try{ ctx = cv.getContext('2d', { desynchronized: true }); }catch(e){}
   if(!ctx) ctx = cv.getContext('2d');
-  if(ctx) skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw, s.edit ? s.edit.obj : null);
+  if(ctx) skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw, s.edit ? s.edit.obj : null, skSelFor(pi));
 }
 function skRerenderVisible(){
   const s = sk; if(!s) return;
@@ -11875,7 +11905,7 @@ function skZoomFit(){
 }
 
 // ---- undo / redo (a snapshot is a copy of the page -> strokes lists; strokes themselves are shared) ----
-function skSnap(){ return { pages: sk.doc.pages.map(p => ({ s: p.s.slice(), t: p.t.slice() })) }; }
+function skSnap(){ return { pages: sk.doc.pages.map(p => ({ s: p.s.slice(), t: p.t.slice(), i: p.i.slice() })) }; }
 function skPushUndo(){
   const s = sk;
   s.undo.push(skSnap());
@@ -11885,7 +11915,8 @@ function skPushUndo(){
 }
 function skRestore(snap){
   const s = sk, same = snap.pages.length === s.doc.pages.length;
-  s.doc.pages = snap.pages.map(p => ({ s: p.s.slice(), t: p.t.slice() }));
+  s.selImg = null; s.selPi = -1;
+  s.doc.pages = snap.pages.map(p => ({ s: p.s.slice(), t: p.t.slice(), i: p.i.slice() }));
   if(same) skRerenderVisible(); else skBuildPages();
   skSyncBtns(); skUpdatePageNo(); skDirty();
 }
@@ -11897,7 +11928,7 @@ function skAddPage(){
   if(s.doc.pages.length >= SK_MAX_PAGES){ alert('This notebook already has ' + SK_MAX_PAGES + ' pages.'); return; }
   skPushUndo();
   const at = s.curPage + 1;
-  s.doc.pages.splice(at, 0, { s: [], t: [] });
+  s.doc.pages.splice(at, 0, { s: [], t: [], i: [] });
   s.curPage = at;
   skBuildPages(); skDirty();
   const el = s.pageEls[at]; if(el) s.scroller.scrollTop = el.offsetTop - 8;
@@ -11909,7 +11940,8 @@ function skDelPage(){
   const msg = n === 1 ? 'Clear everything on this page? (Undo brings it back.)' : 'Delete page ' + (at + 1) + '? (Undo brings it back.)';
   if(!confirm(msg)) return;
   skPushUndo();
-  if(n === 1){ s.doc.pages[0].s = []; s.doc.pages[0].t = []; } else s.doc.pages.splice(at, 1);
+  s.selImg = null; s.selPi = -1;
+  if(n === 1){ s.doc.pages[0].s = []; s.doc.pages[0].t = []; s.doc.pages[0].i = []; } else s.doc.pages.splice(at, 1);
   if(s.curPage >= s.doc.pages.length) s.curPage = s.doc.pages.length - 1;
   skBuildPages(); skDirty();
 }
@@ -11939,6 +11971,7 @@ function skDown(e){
     if(s.cur && s.cur.pt !== 'touch') return;                 // the pen is writing: a resting palm is ignored
     if(e.timeStamp - s.lastPen < 600){ e.preventDefault(); return; }   // the pen is hovering / just lifted: that touch is the hand
     if((e.width || 0) > 45 || (e.height || 0) > 45) return;   // a very large contact area is a palm, not a finger
+    if(s.tool === 'im' && s.selImg && !s.cur && s.touches.size === 0 && skOnSelImg(e)){ skBegin(e); return; }   // drag the selected picture with a finger
     if(s.finger && !s.cur && s.touches.size === 0){ skBegin(e); return; }
     if(s.cur) skCancelStroke();                               // a second finger: that was a pinch, not a stroke
     skTouchDown(e);
@@ -11957,6 +11990,7 @@ function skMove(e){
     e.preventDefault();
     if(cur.erase) skEraseAt(cur, e);
     else if(cur.text) skTextMove(cur, e);
+    else if(cur.img) skImgMove(cur, e);
     else { skAddPts(cur, e); skScheduleLive(cur); }
     return;
   }
@@ -11979,6 +12013,15 @@ function skBegin(e){
   e.preventDefault();
   try{ s.scroller.setPointerCapture(e.pointerId); }catch(err){}
   const erase = s.tool === 'er' || ((pt === 'pen' || pt === 'mouse') && (e.buttons & 34) !== 0);   // pen side button / eraser end / right click
+  if(!erase && s.tool === 'im'){   // Image tool: tap = select, drag = move, drag the corner dot = resize
+    const r = pageEl.getBoundingClientRect(), k = s.doc.pw / r.width, pi = Number(pageEl.dataset.i);
+    const x = (e.clientX - r.left) * k, y = (e.clientY - r.top) * k, sel = s.selImg;
+    let mode = 'none', hit = null;
+    if(sel && s.selPi === pi && skNearHandle(sel, x, y)){ mode = 'resize'; hit = sel; }
+    else { hit = skImgAt(pi, x, y); if(hit){ mode = 'move'; if(hit !== s.selImg || s.selPi !== pi) skSelect(hit, pi); } }
+    s.cur = { pid: e.pointerId, pt, pi, el: pageEl, erase: false, img: true, mode, hit, obj: hit, cx: e.clientX, cy: e.clientY, moved: false, raf: 0, snap: null };
+    return;
+  }
   if(!erase && s.tool === 'tx'){   // Text tool: tap = new text / edit the text under the pen, drag = move that text
     const r = pageEl.getBoundingClientRect(), k = s.doc.pw / r.width, pi = Number(pageEl.dataset.i);
     const x = (e.clientX - r.left) * k, y = (e.clientY - r.top) * k;
@@ -12038,6 +12081,11 @@ function skEnd(cur){
   cancelAnimationFrame(cur.raf); cur.raf = 0;
   skHideRing();
   try{ s.scroller.releasePointerCapture(cur.pid); }catch(err){}
+  if(cur.img){
+    if(cur.moved){ skRenderPageNow(cur.pi); skDirty(); }
+    else if(cur.mode === 'none') skSelect(null, -1);
+    return;
+  }
   if(cur.text){
     if(cur.moved){ skRenderPageNow(cur.pi); skDirty(); }
     else skTextEdit(cur.pi, cur.hit, cur.x0, cur.y0);
@@ -12069,7 +12117,7 @@ function skRenderPageNow(pi){
   const s = sk, el = s && s.pageEls[pi], cv = el && el.firstElementChild;
   if(!cv) return;
   const ctx = cv.getContext('2d');
-  skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw, s.edit ? s.edit.obj : null);
+  skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw, s.edit ? s.edit.obj : null, skSelFor(pi));
 }
 function skHideRing(){ if(sk && sk.ring) sk.ring.style.display = 'none'; }
 function skEraseAt(cur, e){
@@ -12149,6 +12197,7 @@ function skTouchUp(e){
   s.g = null;
   if(s.touches.size === 0){
     if(s.pan && s.tool === 'tx' && !s.pan.moved && e.type === 'pointerup' && e.timeStamp - s.pan.t0 < 500) skTextTapAt(e.clientX, e.clientY);
+    else if(s.pan && s.tool === 'im' && !s.pan.moved && e.type === 'pointerup' && e.timeStamp - s.pan.t0 < 500) skImgTapAt(e.clientX, e.clientY);
     else if(s.pan && e.type === 'pointerup' && Math.hypot(s.pan.vx, s.pan.vy) > 0.15) skFling(s.pan.vx, s.pan.vy);
     s.pan = null;
   } else if(s.touches.size === 1 && !s.finger){
@@ -12286,11 +12335,206 @@ function skTextMove(cur, e){   // dragging an existing text moves it; a tap (no 
   if(!cur.raf) cur.raf = requestAnimationFrame(() => { cur.raf = 0; if(sk) skRenderPageNow(cur.pi); });
 }
 
+// ---- pictures (camera / gallery photos on the page) ----
+// doc.imgs = { id: 'data:image/jpeg;base64,...' } holds the (shrunk) photos once; a page lists where they sit:
+// page.i = [ { id, x, y, w, h } ] in page units. Pictures are drawn UNDER the ink, so you can write on them.
+// Like texts they are never changed in place (undo snapshots share them): a move / resize stores a new object.
+const SK_IMG_MAX = 1800, SK_IMG_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+\/]+={0,2}$/;
+const skImgCache = new Map();   // id -> { img } once decoded, { p } while loading
+function skLoadImg(id, url){
+  const hit = skImgCache.get(id);
+  if(hit && hit.img) return Promise.resolve(hit.img);
+  if(hit && hit.p) return hit.p;
+  const p = new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => { skImgCache.set(id, { img: im }); res(im); };
+    im.onerror = () => { skImgCache.delete(id); rej(new Error('picture could not be read')); };
+    im.src = url;
+  });
+  skImgCache.set(id, { p });
+  return p;
+}
+function skGetImg(doc, id){   // decoded picture, or null (and a load is started) while it is not ready
+  const h = skImgCache.get(id);
+  if(h && h.img) return h.img;
+  if(!h && doc.imgs[id] && sk && sk.doc === doc){
+    skLoadImg(id, doc.imgs[id]).then(() => { if(sk && sk.doc === doc) skRerenderVisible(); }).catch(() => {});
+  }
+  return null;
+}
+async function skPreloadPage(doc, pi){
+  await Promise.all(doc.pages[pi].i.map(im => skLoadImg(im.id, doc.imgs[im.id]).catch(() => null)));
+}
+function skForget(doc){ if(sk && sk.doc === doc) return; for(const id of Object.keys(doc.imgs)) skImgCache.delete(id); }
+function skSerialize(doc){   // only pictures a page still uses are written
+  const imgs = {};
+  for(const p of doc.pages) for(const im of p.i) if(doc.imgs[im.id]) imgs[im.id] = doc.imgs[im.id];
+  return JSON.stringify({ v: 1, pw: doc.pw, ph: doc.ph, bg: doc.bg, imgs, pages: doc.pages });
+}
+function skNewImgId(){ return (Date.now().toString(36) + Math.random().toString(36).slice(2, 10)).replace(/[^a-z0-9]/g, ''); }
+function skDrawImgs(ctx, doc, pi, s){
+  for(const im of doc.pages[pi].i){
+    const img = skGetImg(doc, im.id);
+    if(img) ctx.drawImage(img, im.x * s, im.y * s, im.w * s, im.h * s);
+    else { ctx.save(); ctx.fillStyle = '#e6e6e6'; ctx.fillRect(im.x * s, im.y * s, im.w * s, im.h * s); ctx.restore(); }
+  }
+}
+function skDrawSel(ctx, im, s){   // frame + corner handle round the picture being moved / resized (never exported)
+  const bs = sk ? s / (sk.k0 * sk.zoom) : 1;   // canvas pixels per css pixel
+  ctx.save();
+  ctx.strokeStyle = '#2f7be0'; ctx.lineWidth = 2 * bs; ctx.setLineDash([8 * bs, 5 * bs]);
+  ctx.strokeRect(im.x * s, im.y * s, im.w * s, im.h * s);
+  ctx.setLineDash([]); ctx.fillStyle = '#2f7be0'; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2 * bs;
+  ctx.beginPath(); ctx.arc((im.x + im.w) * s, (im.y + im.h) * s, 12 * bs, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function skSelFor(pi){ const s = sk; return (s && s.tool === 'im' && s.selImg && s.selPi === pi) ? s.selImg : null; }
+function skImgAt(pi, x, y){
+  const arr = sk.doc.pages[pi].i;
+  for(let i = arr.length - 1; i >= 0; i--){ const m = arr[i]; if(x >= m.x && x <= m.x + m.w && y >= m.y && y <= m.y + m.h) return m; }
+  return null;
+}
+function skNearHandle(im, x, y){ return Math.hypot(x - (im.x + im.w), y - (im.y + im.h)) <= 30 / (sk.k0 * sk.zoom); }
+function skSelect(obj, pi){
+  const s = sk, old = s.selPi;
+  s.selImg = obj || null; s.selPi = obj ? pi : -1;
+  if(old >= 0 && old < s.doc.pages.length) skRenderPageNow(old);
+  if(obj && pi !== old) skRenderPageNow(pi);
+}
+function skOnSelImg(e){   // does this touch land on the selected picture (or its handle)?
+  const s = sk, el = e.target && e.target.closest ? e.target.closest('.sk-page') : null;
+  if(!s.selImg || !el || Number(el.dataset.i) !== s.selPi) return false;
+  const r = el.getBoundingClientRect(), k = s.doc.pw / r.width, x = (e.clientX - r.left) * k, y = (e.clientY - r.top) * k, m = s.selImg;
+  return skNearHandle(m, x, y) || (x >= m.x && x <= m.x + m.w && y >= m.y && y <= m.y + m.h);
+}
+function skImgTapAt(cx, cy){
+  const s = sk; if(!s) return;
+  for(let i = 0; i < s.pageEls.length; i++){
+    const r = s.pageEls[i].getBoundingClientRect();
+    if(cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom){
+      const k = s.doc.pw / r.width, hit = skImgAt(i, (cx - r.left) * k, (cy - r.top) * k);
+      skSelect(hit, i); return;
+    }
+  }
+  skSelect(null, -1);
+}
+function skImgMove(cur, e){   // drag a picture, or its corner handle to resize
+  const s = sk; if(!cur.hit || cur.mode === 'none') return;
+  if(!cur.moved){
+    if(Math.hypot(e.clientX - cur.cx, e.clientY - cur.cy) < 6) return;
+    cur.moved = true; skPushUndo();
+    const arr = s.doc.pages[cur.pi].i, i = arr.indexOf(cur.hit);
+    cur.obj = Object.assign({}, cur.hit);
+    if(i >= 0) arr[i] = cur.obj;
+    s.selImg = cur.obj;
+  }
+  const k = s.doc.pw / cur.el.getBoundingClientRect().width, dx = (e.clientX - cur.cx) * k, dy = (e.clientY - cur.cy) * k;
+  if(cur.mode === 'move'){ cur.obj.x = cur.hit.x + dx; cur.obj.y = cur.hit.y + dy; }
+  else { const nw = Math.min(s.doc.pw * 3, Math.max(40, cur.hit.w + dx)); cur.obj.w = nw; cur.obj.h = nw * cur.hit.h / cur.hit.w; }
+  if(!cur.raf) cur.raf = requestAnimationFrame(() => { cur.raf = 0; if(sk) skRenderPageNow(cur.pi); });
+}
+// A photo from the camera is 4000+ px and several MB: it is shrunk to SK_IMG_MAX on its long side and stored as JPEG.
+async function skShrinkImage(file){
+  let src = null, W = 0, H = 0;
+  if(typeof createImageBitmap === 'function'){
+    try{ src = await createImageBitmap(file, { imageOrientation: 'from-image' }); W = src.width; H = src.height; }catch(e){ src = null; }
+  }
+  if(!src){
+    src = await new Promise((res, rej) => {
+      const u = URL.createObjectURL(file), im = new Image();
+      im.onload = () => { URL.revokeObjectURL(u); res(im); };
+      im.onerror = () => { URL.revokeObjectURL(u); rej(new Error('this file is not a picture the browser can open')); };
+      im.src = u;
+    });
+    W = src.naturalWidth; H = src.naturalHeight;
+  }
+  if(!W || !H) throw new Error('empty picture');
+  const sc = Math.min(1, SK_IMG_MAX / Math.max(W, H)), cv = document.createElement('canvas');
+  cv.width = Math.max(1, Math.round(W * sc)); cv.height = Math.max(1, Math.round(H * sc));
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, cv.width, cv.height);   // JPEG has no transparency
+  ctx.drawImage(src, 0, 0, cv.width, cv.height);
+  const url = cv.toDataURL('image/jpeg', 0.82), out = { url, w: cv.width, h: cv.height };
+  cv.width = cv.height = 0;
+  if(src && typeof src.close === 'function') src.close();
+  if(!url.startsWith('data:image/jpeg')) throw new Error('could not make a JPEG');
+  return out;
+}
+async function skInsertImage(pic){
+  const s = sk; if(!s) return;
+  const id = skNewImgId();
+  s.doc.imgs[id] = pic.url;
+  try{ await skLoadImg(id, pic.url); }catch(e){ delete s.doc.imgs[id]; throw e; }
+  if(sk !== s) return;
+  skCommitText();
+  const pi = Math.min(s.curPage, s.doc.pages.length - 1), el = s.pageEls[pi];
+  let iw = s.doc.pw * 0.7, ih = iw * pic.h / pic.w;
+  if(ih > s.doc.ph * 0.8){ ih = s.doc.ph * 0.8; iw = ih * pic.w / pic.h; }
+  const k = s.doc.pw / (parseFloat(el.style.width) || el.clientWidth || 1);
+  const top = Math.max(0, s.scroller.getBoundingClientRect().top - el.getBoundingClientRect().top) * k;   // appears where you are looking
+  const obj = { id, x: (s.doc.pw - iw) / 2, y: Math.max(20, Math.min(s.doc.ph - ih - 20, top + 30)), w: iw, h: ih };
+  skPushUndo();
+  s.doc.pages[pi].i.push(obj);
+  if(s.tool !== 'im'){ s.tool = 'im'; skRefreshBar(); skCfgSave(); }
+  skSelect(obj, pi);
+  skRenderPageNow(pi);
+  skDirty();
+}
+async function skImgFiles(el){
+  const s = sk; if(!s || !el || !el.files) return;
+  const files = Array.from(el.files).slice(0, 12); el.value = '';
+  let n = 0;
+  for(const f of files){
+    if(sk !== s) return;
+    if(f.type && !/^image\//.test(f.type)) continue;
+    skStatus('Adding photo ' + (++n) + '\u2026');
+    try{ await skInsertImage(await skShrinkImage(f)); }
+    catch(err){ alert("Couldn't add " + (f.name || 'that photo') + ': ' + ((err && err.message) || 'unknown error') + '. (HEIC photos from some phones can\'t be opened by the browser; take it with the camera button instead.)'); }
+  }
+  skStatus('');
+}
+function skPickCamera(){ skCommitText(); skFlushNow(); const i = document.getElementById('skFileCam'); if(i){ i.value = ''; i.click(); } }   // saved first: the camera app can push the browser out of memory
+function skPickGallery(){ skCommitText(); const i = document.getElementById('skFilePick'); if(i){ i.value = ''; i.click(); } }
+function skDelImg(){
+  const s = sk, m = s && s.selImg; if(!m || s.cur) return;
+  const arr = s.doc.pages[s.selPi].i, i = arr.indexOf(m); if(i < 0) return;
+  skPushUndo(); arr.splice(i, 1);
+  const pi = s.selPi; s.selImg = null; s.selPi = -1;
+  skRenderPageNow(pi); skDirty();
+}
+function skFitImg(){   // full page width
+  const s = sk, m = s && s.selImg; if(!m || s.cur) return;
+  const arr = s.doc.pages[s.selPi].i, i = arr.indexOf(m); if(i < 0) return;
+  skPushUndo();
+  const w = s.doc.pw - 40, nm = { id: m.id, x: 20, y: m.y, w, h: w * m.h / m.w };
+  arr[i] = nm; s.selImg = nm;
+  skRenderPageNow(s.selPi); skDirty();
+}
+async function skRotateImg(){
+  const s = sk, m = s && s.selImg; if(!m || s.cur) return;
+  const pi = s.selPi;
+  try{
+    const img = await skLoadImg(m.id, s.doc.imgs[m.id]);
+    if(sk !== s || s.selImg !== m) return;
+    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height, cv = document.createElement('canvas');
+    cv.width = h; cv.height = w;
+    const ctx = cv.getContext('2d'); ctx.translate(h, 0); ctx.rotate(Math.PI / 2); ctx.drawImage(img, 0, 0);   // 90 degrees clockwise
+    const url = cv.toDataURL('image/jpeg', 0.85); cv.width = cv.height = 0;
+    const id = skNewImgId(); s.doc.imgs[id] = url; await skLoadImg(id, url);
+    const arr = s.doc.pages[pi].i, i = arr.indexOf(m); if(i < 0 || sk !== s) return;
+    skPushUndo();
+    const cx = m.x + m.w / 2, cy = m.y + m.h / 2, nm = { id, x: cx - m.h / 2, y: cy - m.w / 2, w: m.h, h: m.w };
+    arr[i] = nm; s.selImg = nm;
+    skRenderPageNow(pi); skDirty();
+  }catch(err){ alert("Couldn't turn the picture: " + ((err && err.message) || 'unknown error')); }
+}
+
 // ---- export ----
 async function skExportPng(){
   const s = sk; if(!s) return;
   skCommitText();
   const pi = s.curPage, doc = s.doc, title = s.title;
+  try{ await skPreloadPage(doc, pi); }catch(e){}
   const cv = skRenderToCanvas(doc, pi, 2000);
   const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
   cv.width = cv.height = 0;
@@ -12307,6 +12551,7 @@ async function skExportPdf(){
     const pdf = await PL.PDFDocument.create();
     const wide = doc.pw > doc.ph, PW = wide ? 842 : 595, PH = wide ? 595 : 842;
     for(let i = 0; i < doc.pages.length; i++){
+      await skPreloadPage(doc, i);
       const cv = skRenderToCanvas(doc, i, 1800);
       const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.92));
       cv.width = cv.height = 0;
@@ -12408,7 +12653,8 @@ const UI_ACTIONS = Object.freeze({
   toggleHighlightAtSelection, toggleStyleMenu, applyTextStyle, applyCustomStyle, applyLineColor, toggleIndexPanel, toggleLoopAudio, toggleMarkdownHelp, toggleOutlinePanel,
   toggleSelectMode, toggleSettingsPanel, toggleShelfPlay, toggleShelfView, toggleAllCats, toggleSortMode,
   toggleStrikeAtSelection, undoDelete, undoEdit, undoTableChange, quickBackup,
-  chooseSketchTemplate, skTool, skColor, skColorLive, skColorDone, skWidth, skUndo, skRedo, skToggleFinger, skSetBg, skAddPage, skDelPage, skZoomStep, skZoomFit, skExportPng, skExportPdf
+  chooseSketchTemplate, skTool, skColor, skColorLive, skColorDone, skWidth, skUndo, skRedo, skToggleFinger, skSetBg, skAddPage, skDelPage, skZoomStep, skZoomFit, skExportPng, skExportPdf,
+  skPickCamera, skPickGallery, skImgFiles, skRotateImg, skFitImg, skDelImg
 });
 (function installUiDispatcher(){
   const SELECTORS = {
