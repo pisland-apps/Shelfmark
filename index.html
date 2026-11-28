@@ -336,6 +336,8 @@
   /* reader */
   #reader{position:fixed;inset:0;background:var(--paper);display:none;flex-direction:column;z-index:10;}
   #reader.open{display:flex;}
+  /* v1.85.1: with a book (or the tags page) open, the shelf behind it must not keep its own scroll bar: it scrolled nothing, and dragging it looked like the book's bar. The shelf keeps its scroll position. */
+  html:has(#reader.open), html:has(#tagsPage.open){overflow:hidden;}
   .rbar{
     display:flex;align-items:center;gap:12px;padding:calc(14px + env(safe-area-inset-top,0px)) 18px 14px;
     border-bottom:1px solid var(--line); flex-shrink:0;
