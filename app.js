@@ -8,8 +8,8 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.84.4';
-const APP_VERSION_DATE = '2026-11-20';
+const APP_VERSION = '1.85.0';
+const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
 
@@ -397,10 +397,11 @@ async function lockNow(){
   document.getElementById('lockScreen').classList.remove('hidden');
   try{ if(document.activeElement && document.activeElement.blur) document.activeElement.blur(); }catch(e){}
   try{ flushDraftNow(); }catch(e){}
+  let skSaved = null; try{ skSaved = skFlushNow(); }catch(e){}   // v1.85.0: handwriting still waiting for its autosave
   // Bounded wait: a stuck write must not keep the key in memory forever. The clipboard clear (v1.78.1) runs beside
   // the queued writes and is bounded to 1.5 s, so it can never delay the lock.
   const clipDone = Promise.race([clipClearForLock().catch(()=>{}), new Promise(r => setTimeout(r, 1500))]);
-  await Promise.race([Promise.all([dbWriteQueue, clipDone]), new Promise(r => setTimeout(r, 4000))]);
+  await Promise.race([Promise.all([dbWriteQueue, clipDone, skSaved]), new Promise(r => setTimeout(r, 4000))]);
   syncPost({ t:'lock' });   // v1.84.0: locking one window locks them all
   cryptoKey = null;
   allowUnload = true;   // v1.83.0: the lock's own reload must not raise the "leave?" question (drafts are already kept)
@@ -605,8 +606,8 @@ async function doAuthChange(){
 }
 
 // ---- IndexedDB --------------------------------------------------------------
-const TYPE_COLOR = {pdf:'var(--pdf)', markdown:'var(--md)', image:'var(--img)', audio:'var(--audio)'};
-const TYPE_LABEL = {pdf:'PDF', markdown:'Note', image:'Picture', audio:'Recording'};
+const TYPE_COLOR = {pdf:'var(--pdf)', markdown:'var(--md)', image:'var(--img)', audio:'var(--audio)', sketch:'var(--sk)'};
+const TYPE_LABEL = {pdf:'PDF', markdown:'Note', image:'Picture', audio:'Recording', sketch:'Handwriting'};
 let db, pendingFile = null, pendingType = null, pendingBlankNote = false;
 let curId = null, curBlobUrl = null, curType = null, curNoteRaw = null;
 // v1.62.0: sub-tabs inside one note. The note is still ONE stored text; each tab after the
@@ -2126,7 +2127,7 @@ async function doImportV2(){
 //   - type is checked against the four kinds the app knows, instead of
 //     trusting whatever string the file contains.
 const SAFE_ID_RE = /^[\w.-]{1,64}$/;
-const KNOWN_ITEM_TYPES = new Set(['markdown','pdf','image','audio']);
+const KNOWN_ITEM_TYPES = new Set(['markdown','pdf','image','audio','sketch']);
 // v1.64.3: what an imported item's descriptive fields may hold. A backup (plain JSON in particular, which has
 // no authentication) is untrusted input: a title that is a number or an object used to be stored as is and then
 // stopped the shelf from drawing. Only clearly unusable values are replaced; ordinary text, Chinese, emoji and
@@ -2602,13 +2603,14 @@ async function saveItem(){
     else alert("Couldn't save this item — please try again.");
     return; // keep the Add sheet open with the fields intact
   }
-  const wasBlankNote = pendingBlankNote;
+  const wasBlankNote = pendingBlankNote, wasSketch = pendingType === 'sketch' && !pendingBlankNote;
   closeAdd();
   render();
   // A freshly created blank note is pointless to look at unopened — jump
   // straight into its editor so "start a blank note" acts like a real
   // "new note" action rather than just adding an empty shelf row.
   if(wasBlankNote){ await openReader(item.id); startEditNote(); }
+  else if(wasSketch){ await openReader(item.id); }
 }
 
 // ---- Quick "new note" shortcut ----
@@ -2784,8 +2786,8 @@ function rowCoverHTML(it){
   if(shelfViewMode() !== 'thumbs') return it.cover ? `<img class="cover-thumb" src="${escapeHtml(it.cover)}">` : '';
   const src = thumbSrcOf(it);
   if(src) return `<div class="tbox" data-tid="${escapeHtml(it.id)}"><img src="${escapeHtml(src)}" alt=""></div>`;
-  const need = (it.type === 'pdf' || it.type === 'image') && it.thumbFail !== thumbStamp(it);
-  const glyph = it.type === 'audio' ? '&#9835;' : escapeHtml(TYPE_LABEL[it.type] || '').toUpperCase();
+  const need = (it.type === 'pdf' || it.type === 'image' || it.type === 'sketch') && it.thumbFail !== thumbStamp(it);
+  const glyph = it.type === 'audio' ? '&#9835;' : it.type === 'sketch' ? '&#9997;&#xFE0E;' : escapeHtml(TYPE_LABEL[it.type] || '').toUpperCase();
   return `<div class="tbox"${need ? ' data-need="1"' : ''} data-tid="${escapeHtml(it.id)}"><span class="tph">${glyph}</span></div>`;
 }
 async function thumbFromPdf(blob){
@@ -2816,7 +2818,7 @@ async function thumbMake(id){
   if(!full || !(full.content instanceof Blob)) return '';
   const stamp = thumbStamp(full);
   let url = '';
-  try{ url = full.type === 'pdf' ? await thumbFromPdf(full.content) : full.type === 'image' ? await thumbFromImage(full.content) : ''; }catch(e){ url = ''; }
+  try{ url = full.type === 'pdf' ? await thumbFromPdf(full.content) : full.type === 'image' ? await thumbFromImage(full.content) : full.type === 'sketch' ? await skThumbFromBlob(full.content) : ''; }catch(e){ url = ''; }
   try{ await putMetaOnly(id, url ? { thumb: url, thumbAt: stamp, thumbFail: null } : { thumbFail: stamp }); }catch(e){ /* quota etc.: the tile still shows it this time */ }
   return url;
 }
@@ -3226,6 +3228,7 @@ async function saveEdit(){
 async function openReader(id){
   refreshLockButtons();
   if(!pdfConfirmLeave()) return;   // unsaved PDF edits
+  skLeave();   // a handwriting notebook that was open is saved first
   pdfResetSession();
   flushDraftNow(); // opening another item while a note is mid-edit (palette jump, note link…) must not lose that edit
   stopDraftTimer();
@@ -3414,6 +3417,8 @@ async function openReader(id){
       const pageEl = document.getElementById('pdfPage');
       if(pageEl) pageEl.innerHTML = `<p style="color:var(--pdf);">Could not open this PDF: ${escapeHtml(pdfErr.message)}</p>`;
     }
+  } else if(it.type === 'sketch'){
+    await skOpen(id, it, c);
   } else if(it.type === 'image'){
     curBlobUrl = URL.createObjectURL(it.content);
     c.innerHTML = `<img class="full" src="${curBlobUrl}">`;
@@ -7826,6 +7831,7 @@ function wireHeadingFold(container){
 function closeReader(){
   closeExportItemMenu();
   if(!pdfConfirmLeave()) return;   // unsaved PDF edits: stay open if the user says no
+  skLeave();
   pdfResetSession();
   dropTableUndo();
   flushDraftNow(); // leaving mid-edit keeps the draft (offered back next time this note is opened)
@@ -10710,6 +10716,8 @@ function buildStaticCommands(){
   }));
   return [
     { id:'new-note', icon:'&#128221;', label:'New note', hint:'', action: ()=>quickNewNote() },
+    { id:'new-sketch', icon:'&#9997;&#xFE0E;', label:'New handwriting page (S Pen)', hint:'tall A4', action: ()=>quickNewSketch(false) },
+    { id:'new-sketch-wide', icon:'&#9997;&#xFE0E;', label:'New handwriting page \u2014 wide', hint:'landscape', action: ()=>quickNewSketch(true) },
     { id:'new-index', icon:'&#128450;&#65039;', label:'New index note (all categories)', hint:'', action: ()=>quickNewNote('Index', NOTE_TEMPLATES.index.content()) },
     { id:'add-item', icon:'&#10133;', label:'Add item\u2026', hint:'pdf / note / image / audio', action: ()=>openAdd() },
     { id:'import', icon:'&#8681;', label:'Import from JSON', hint:'', action: ()=>{ importOnlyNewNext = false; document.getElementById('importPick').click(); } },
@@ -11382,6 +11390,813 @@ async function extSync(interactive){
   if(interactive && msgs.length) alert(msgs.join('\n\n'));
 }
 // ============================================================================
+// v1.85.0 — Handwriting notebook ("sketch" items): ink with an S Pen / stylus.
+//
+// An item of type 'sketch' stores a small JSON document (inside the normal
+// encrypted content blob, so backup / import / export treat it like any other
+// file): { v:1, pw, ph, bg, pages:[ { s:[ stroke, ... ] } ] } where a stroke is
+// { k:'pen'|'mk'|'hl', c:'#rrggbb', w:width, p:[[x,y,pressure], ...] } in
+// page units (pw x ph, tall A4 = 1000 x 1414, wide = 1414 x 1000). Strokes are
+// vectors, so zooming never blurs them and the eraser removes whole strokes.
+//
+// Input rules (Pointer Events):
+//   - pen (S Pen)  : always draws; pressure sets the width of the pen tool; the
+//                    pen's side button (or the eraser end) erases while held.
+//   - touch        : scrolls (1 finger) / pans + pinch-zooms (2 fingers); it never
+//                    draws, so a resting palm cannot leave marks. Touches are also
+//                    ignored while the pen is near the screen and for big contact
+//                    areas. "Finger draws" turns finger drawing on for devices
+//                    without a pen (two fingers then pan / zoom).
+//   - mouse        : left button draws, right button erases.
+// ============================================================================
+const SK_COLORS = ['#111111','#5a5a5a','#d6453d','#e07b2a','#2f9e55','#1f6fd6','#7a4fc2','#d65a9b','#8a5a2b'];
+const SK_HL_COLORS = ['#ffe14d','#9bf06b','#6fd8ff','#ff9ecb','#ffb066','#c8a7ff'];
+const SK_TOOLS = {
+  pen:{ label:'Pen', min:0.5, max:12, step:0.5 },
+  mk:{ label:'Marker', min:2, max:30, step:0.5 },
+  hl:{ label:'Highlighter', min:8, max:60, step:1 },
+  er:{ label:'Eraser', min:6, max:80, step:1 }
+};
+const SK_BGS = { plain:'Plain', grid:'Grid', lined:'Lined', dot:'Dots' };
+const SK_MAX_PAGES = 300, SK_MAX_POINTS = 3000000, SK_MAX_PIXELS = 16e6, SK_ZMIN = 0.5, SK_ZMAX = 3;
+const SK_HEX_RE = /^#[0-9a-fA-F]{6}$/;
+let sk = null;      // the open handwriting notebook, or null
+let skGlobalsOn = false;
+
+function skNewDocBlob(wide){
+  const doc = { v:1, pw: wide ? 1414 : 1000, ph: wide ? 1000 : 1414, bg:'grid', pages:[{ s:[] }] };
+  return new Blob([JSON.stringify(doc)], { type:'application/json' });
+}
+// A backup is untrusted input: only well-formed numbers, colours and sizes get through, and the amount is capped.
+function skCleanDoc(raw){
+  const d = { v:1, pw:1000, ph:1414, bg:'grid', pages:[] };
+  if(raw && typeof raw === 'object'){
+    if(raw.pw === 1414 && raw.ph === 1000){ d.pw = 1414; d.ph = 1000; }
+    if(typeof raw.bg === 'string' && Object.prototype.hasOwnProperty.call(SK_BGS, raw.bg)) d.bg = raw.bg;
+    const pages = Array.isArray(raw.pages) ? raw.pages.slice(0, SK_MAX_PAGES) : [];
+    let budget = SK_MAX_POINTS;
+    const cl = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    for(const pg of pages){
+      const strokes = [];
+      const src = pg && Array.isArray(pg.s) ? pg.s : [];
+      for(const st of src){
+        if(!st || !Array.isArray(st.p) || budget <= 0) continue;
+        const k = (st.k === 'mk' || st.k === 'hl') ? st.k : 'pen';
+        const c = (typeof st.c === 'string' && SK_HEX_RE.test(st.c)) ? st.c : '#111111';
+        const w = Number.isFinite(st.w) ? cl(st.w, 0.3, 200) : 2.5;
+        const p = [];
+        for(const q of st.p){
+          if(budget <= 0) break;
+          if(!Array.isArray(q) || !Number.isFinite(q[0]) || !Number.isFinite(q[1])) continue;
+          p.push([cl(q[0], -100, d.pw + 100), cl(q[1], -100, d.ph + 100), Number.isFinite(q[2]) ? cl(q[2], 0, 1) : 0.5]);
+          budget--;
+        }
+        if(p.length) strokes.push({ k, c, w, p });
+      }
+      d.pages.push({ s: strokes });
+    }
+  }
+  if(!d.pages.length) d.pages.push({ s: [] });
+  return d;
+}
+
+// ---- drawing ----
+function skWidths(st){   // per-point widths: the pen follows pressure (smoothed), the other tools are constant
+  const n = st.p.length, out = new Array(n);
+  if(st.k !== 'pen'){ out.fill(st.w); return out; }
+  let prev = 0;
+  for(let i = 0; i < n; i++){
+    const raw = st.w * (0.35 + 1.3 * st.p[i][2]);
+    prev = i ? prev * 0.65 + raw * 0.35 : raw;
+    out[i] = prev;
+  }
+  return out;
+}
+function skDrawStroke(ctx, st, s){   // s = canvas pixels per page unit
+  const p = st.p, n = p.length;
+  if(!n) return;
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = st.c; ctx.fillStyle = st.c;
+  ctx.globalAlpha = st.k === 'hl' ? 0.35 : 1;
+  const W = skWidths(st);
+  if(n === 1){
+    ctx.beginPath(); ctx.arc(p[0][0] * s, p[0][1] * s, Math.max(0.5, W[0] * s / 2), 0, Math.PI * 2); ctx.fill();
+  } else if(st.k !== 'pen'){
+    ctx.lineWidth = st.w * s;
+    ctx.beginPath(); ctx.moveTo(p[0][0] * s, p[0][1] * s);
+    for(let i = 1; i < n - 1; i++) ctx.quadraticCurveTo(p[i][0] * s, p[i][1] * s, (p[i][0] + p[i+1][0]) * s / 2, (p[i][1] + p[i+1][1]) * s / 2);
+    ctx.lineTo(p[n-1][0] * s, p[n-1][1] * s);
+    ctx.stroke();
+  } else {
+    let ax = p[0][0] * s, ay = p[0][1] * s;
+    for(let i = 1; i < n; i++){
+      const last = i === n - 1;
+      const bx = last ? p[i][0] * s : (p[i][0] + p[i+1][0]) * s / 2, by = last ? p[i][1] * s : (p[i][1] + p[i+1][1]) * s / 2;
+      ctx.lineWidth = Math.max(0.4, (W[i-1] + W[i]) / 2 * s);
+      ctx.beginPath(); ctx.moveTo(ax, ay);
+      if(last) ctx.lineTo(bx, by); else ctx.quadraticCurveTo(p[i][0] * s, p[i][1] * s, bx, by);
+      ctx.stroke();
+      ax = bx; ay = by;
+    }
+  }
+  ctx.restore();
+}
+function skPaintBg(ctx, doc, s){
+  const bg = doc.bg;
+  if(bg === 'plain') return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(60,90,140,0.22)'; ctx.fillStyle = 'rgba(60,90,140,0.35)';
+  ctx.lineWidth = Math.max(0.8, s * 0.8);
+  const W = doc.pw * s, H = doc.ph * s, step = 40 * s;
+  ctx.beginPath();
+  if(bg === 'grid'){
+    for(let x = step; x < W; x += step){ ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+    for(let y = step; y < H; y += step){ ctx.moveTo(0, y); ctx.lineTo(W, y); }
+    ctx.stroke();
+  } else if(bg === 'lined'){
+    for(let y = step * 2; y < H; y += step){ ctx.moveTo(0, y); ctx.lineTo(W, y); }
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(214,69,61,0.35)'; ctx.beginPath(); ctx.moveTo(110 * s, 0); ctx.lineTo(110 * s, H); ctx.stroke();
+  } else if(bg === 'dot'){
+    const r = Math.max(1, s * 1.3);
+    for(let x = step; x < W; x += step) for(let y = step; y < H; y += step){ ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+  }
+  ctx.restore();
+}
+function skPaintPage(ctx, doc, pi, s){
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, doc.pw * s + 1, doc.ph * s + 1);
+  skPaintBg(ctx, doc, s);
+  for(const st of doc.pages[pi].s) skDrawStroke(ctx, st, s);
+}
+function skRenderToCanvas(doc, pi, widthPx){
+  const s = widthPx / doc.pw, cv = document.createElement('canvas');
+  cv.width = Math.max(1, Math.round(widthPx)); cv.height = Math.max(1, Math.round(doc.ph * s));
+  skPaintPage(cv.getContext('2d'), doc, pi, s);
+  return cv;
+}
+function skThumb(doc){
+  try{
+    const w = THUMB_W, s = w / doc.pw, cv = document.createElement('canvas');
+    cv.width = w; cv.height = Math.max(1, Math.round(Math.min(doc.ph * s, w * 4 / 3)));
+    const ctx = cv.getContext('2d'); if(!ctx) return '';
+    skPaintPage(ctx, doc, 0, s);
+    const url = cv.toDataURL('image/jpeg', 0.8); cv.width = cv.height = 0;
+    return url.startsWith('data:image/') ? url : '';
+  }catch(e){ return ''; }
+}
+async function skThumbFromBlob(blob){
+  let raw = null;
+  try{ raw = JSON.parse(await blob.text()); }catch(e){ return ''; }
+  return skThumb(skCleanDoc(raw));
+}
+
+// ---- eraser geometry ----
+const skBoxes = new WeakMap();
+function skBBox(st){
+  let b = skBoxes.get(st);
+  if(!b){
+    b = [Infinity, Infinity, -Infinity, -Infinity];
+    for(const q of st.p){ if(q[0] < b[0]) b[0] = q[0]; if(q[1] < b[1]) b[1] = q[1]; if(q[0] > b[2]) b[2] = q[0]; if(q[1] > b[3]) b[3] = q[1]; }
+    skBoxes.set(st, b);
+  }
+  return b;
+}
+function skHit(st, x, y, r){
+  const b = skBBox(st), m = r + st.w / 2;
+  if(x < b[0] - m || x > b[2] + m || y < b[1] - m || y > b[3] + m) return false;
+  const p = st.p, m2 = m * m;
+  if(p.length === 1){ const dx = p[0][0] - x, dy = p[0][1] - y; return dx * dx + dy * dy <= m2; }
+  for(let i = 1; i < p.length; i++){
+    const ax = p[i-1][0], ay = p[i-1][1], vx = p[i][0] - ax, vy = p[i][1] - ay, L = vx * vx + vy * vy;
+    let t = L ? ((x - ax) * vx + (y - ay) * vy) / L : 0; t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const dx = ax + vx * t - x, dy = ay + vy * t - y;
+    if(dx * dx + dy * dy <= m2) return true;
+  }
+  return false;
+}
+
+// ---- settings (colour, size, tool per device, kept in the encrypted app prefs) ----
+function skCfgLoad(){
+  const c = (prefs.skCfg && typeof prefs.skCfg === 'object') ? prefs.skCfg : {};
+  const hex = (v, d) => (typeof v === 'string' && SK_HEX_RE.test(v)) ? v : d;
+  const num = (v, t, d) => Number.isFinite(v) ? Math.min(SK_TOOLS[t].max, Math.max(SK_TOOLS[t].min, v)) : d;
+  const cw = c.widths || {}, cc = c.colors || {};
+  return {
+    tool: Object.prototype.hasOwnProperty.call(SK_TOOLS, c.tool) ? c.tool : 'pen',
+    colors: { pen: hex(cc.pen, '#111111'), mk: hex(cc.mk, '#d6453d'), hl: hex(cc.hl, '#ffe14d') },
+    widths: { pen: num(cw.pen, 'pen', 2.5), mk: num(cw.mk, 'mk', 9), hl: num(cw.hl, 'hl', 26), er: num(cw.er, 'er', 18) },
+    finger: c.finger === true,
+    recent: Array.isArray(c.recent) ? c.recent.filter(v => typeof v === 'string' && SK_HEX_RE.test(v)).slice(0, 8) : []
+  };
+}
+let skCfgTimer = 0;
+function skCfgSave(){
+  if(!sk) return;
+  clearTimeout(skCfgTimer);
+  skCfgTimer = setTimeout(() => {
+    if(!sk) return;
+    prefs.skCfg = { tool: sk.tool, colors: { ...sk.colors }, widths: { ...sk.widths }, finger: sk.finger, recent: sk.recent.slice(0, 8) };
+    try{ putPrefs(prefs).catch(() => {}); }catch(e){}
+  }, 700);
+}
+
+// ---- open / close ----
+async function skOpen(id, it, c){
+  let raw = null;
+  try{ raw = JSON.parse(await it.content.text()); }catch(e){ raw = null; }
+  const cfg = skCfgLoad();
+  sk = {
+    id, title: it.title, doc: skCleanDoc(raw), undo: [], redo: [],
+    tool: cfg.tool, colors: cfg.colors, widths: cfg.widths, finger: cfg.finger, recent: cfg.recent,
+    zoom: 1, k0: 1, dirty: false, saveTimer: 0, saving: null, pageEls: [], io: null, cur: null,
+    touches: new Map(), pan: null, g: null, lastPen: -1e9, curPage: 0, rerender: 0, fling: 0, raf: 0, scroller: null, ring: null
+  };
+  c.className = 'sk-mode';
+  c.innerHTML = '<div class="sk-bar" id="skBar"></div><div class="sk-scroll" id="skScroll"><div class="sk-pages" id="skPages"></div></div><div class="sk-ring" id="skRing"></div>';
+  sk.scroller = document.getElementById('skScroll');
+  sk.ring = document.getElementById('skRing');
+  sk.pagesEl = document.getElementById('skPages');
+  skRefreshBar();
+  skAttach(sk.scroller);
+  skGlobals();
+  skBuildPages();
+}
+function skGlobals(){
+  if(skGlobalsOn) return;
+  skGlobalsOn = true;
+  window.addEventListener('resize', () => { if(sk){ skLayout(); skScheduleRerender(); } });
+  document.addEventListener('visibilitychange', () => { if(document.hidden && sk) skFlushNow(); });
+  window.addEventListener('pagehide', () => { if(sk) skFlushNow(); });
+  document.addEventListener('keydown', e => {
+    if(!sk || !(e.ctrlKey || e.metaKey)) return;
+    const tg = e.target, tag = tg && tg.tagName;
+    if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const k = (e.key || '').toLowerCase();
+    if(k === 'z' && !e.shiftKey){ e.preventDefault(); skUndo(); }
+    else if(k === 'y' || (k === 'z' && e.shiftKey)){ e.preventDefault(); skRedo(); }
+  });
+}
+function skLeave(){
+  if(!sk) return Promise.resolve();
+  const p = skFlushNow();
+  const s = sk;
+  sk = null;
+  clearTimeout(s.saveTimer); clearTimeout(s.rerender); clearTimeout(skCfgTimer);
+  cancelAnimationFrame(s.fling); cancelAnimationFrame(s.raf);
+  if(s.cur) cancelAnimationFrame(s.cur.raf);
+  if(s.io) s.io.disconnect();
+  for(const el of s.pageEls){ const cv = el.firstElementChild; if(cv){ cv.width = cv.height = 0; } }
+  // the last settings change may still be waiting for its timer
+  prefs.skCfg = { tool: s.tool, colors: { ...s.colors }, widths: { ...s.widths }, finger: s.finger, recent: s.recent.slice(0, 8) };
+  try{ putPrefs(prefs).catch(() => {}); }catch(e){}
+  return p;
+}
+
+// ---- save (autosave 1.5 s after the last change, and whenever the notebook is left) ----
+function skStatus(t){ const el = document.getElementById('skStatus'); if(el) el.textContent = t; }
+function skDirty(){
+  const s = sk; if(!s) return;
+  s.dirty = true;
+  skStatus('Unsaved\u2026');
+  clearTimeout(s.saveTimer);
+  s.saveTimer = setTimeout(() => { skSaveNow(); }, 1500);
+}
+function skSaveNow(){
+  const s = sk; if(!s) return Promise.resolve();
+  return skSaveState(s);
+}
+function skSaveState(s){
+  clearTimeout(s.saveTimer);
+  if(!s.dirty) return s.saving || Promise.resolve();
+  s.dirty = false;
+  const id = s.id, doc = s.doc;
+  s.saving = (s.saving || Promise.resolve()).then(async () => {
+    try{
+      const blob = new Blob([JSON.stringify(doc)], { type:'application/json' });
+      await putContentOnly(id, 'sketch', blob);
+      const now = Date.now(), thumb = skThumb(doc);
+      await putMetaOnly(id, thumb ? { updatedAt: now, thumb, thumbAt: now, thumbFail: null } : { updatedAt: now });
+      if(sk === s) skStatus('Saved');
+    }catch(err){
+      s.dirty = true;
+      if(sk === s){
+        skStatus('Not saved');
+        if(isQuotaError(err)) alert("Your device's storage is full, so this handwriting couldn't be saved. Free up space or export a backup, then keep writing — it will try again.");
+      }
+    }
+  });
+  return s.saving;
+}
+function skFlushNow(){ return sk ? skSaveState(sk) : Promise.resolve(); }
+
+// ---- toolbar ----
+function skRefreshBar(){
+  const bar = document.getElementById('skBar');
+  if(bar){ bar.innerHTML = skBarHTML(); skUpdateDot(); skUpdatePageNo(); skSyncBtns(); }
+}
+function skBarHTML(){
+  const s = sk, t = s.tool, er = t === 'er';
+  const tool = (k, ic) => `<button type="button" class="sk-b${t === k ? ' on' : ''}" data-on-click="skTool" data-arg-click="${k}" title="${SK_TOOLS[k].label}" aria-label="${SK_TOOLS[k].label}">${ic}<small>${SK_TOOLS[k].label}</small></button>`;
+  const cur = er ? '#999999' : s.colors[t];
+  const pal = t === 'hl' ? SK_HL_COLORS : SK_COLORS;
+  const sw = c => `<button type="button" class="sk-sw${c.toLowerCase() === cur.toLowerCase() ? ' on' : ''}" style="background:${c}" data-on-click="skColor" data-arg-click="${c}" aria-label="Ink ${c}"></button>`;
+  const rec = s.recent.filter(c => !pal.includes(c)).slice(0, 5);
+  const cfg = SK_TOOLS[t];
+  const bgOpts = Object.keys(SK_BGS).map(k => `<option value="${k}"${s.doc.bg === k ? ' selected' : ''}>${SK_BGS[k]}</option>`).join('');
+  return `<div class="sk-grp">${tool('pen', '&#10002;&#xFE0E;')}${tool('mk', '&#9998;&#xFE0E;')}${tool('hl', '&#9644;&#xFE0E;')}${tool('er', '&#9003;&#xFE0E;')}</div>`
+    + (er ? '' : `<div class="sk-grp">${pal.map(sw).join('')}${rec.map(sw).join('')}<label class="sk-sw sk-custom" title="Pick any colour"><input type="color" value="${cur}" data-on-input="skColorLive" data-args-input='["$el"]' data-on-change="skColorDone" data-args-change='["$el"]' aria-label="Custom ink colour"></label></div>`)
+    + `<div class="sk-grp"><input type="range" class="sk-range" min="${cfg.min}" max="${cfg.max}" step="${cfg.step}" value="${s.widths[t]}" data-on-input="skWidth" data-args-input='["$el"]' aria-label="${cfg.label} size"><span class="sk-dot" id="skDot"></span></div>`
+    + `<div class="sk-grp"><button type="button" class="sk-b" id="skUndoBtn" data-on-click="skUndo" title="Undo (Ctrl+Z)" aria-label="Undo">&#8630;</button><button type="button" class="sk-b" id="skRedoBtn" data-on-click="skRedo" title="Redo (Ctrl+Y)" aria-label="Redo">&#8631;</button>`
+    + `<button type="button" class="sk-b${s.finger ? ' on' : ''}" data-on-click="skToggleFinger" title="Off: only the pen writes and a finger scrolls. On: a finger writes too (two fingers scroll and zoom)">&#9757;&#xFE0E;<small>${s.finger ? 'Finger writes' : 'Finger scrolls'}</small></button></div>`
+    + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skAddPage" title="Add a page after this one" aria-label="Add page">+<small>Page</small></button><span class="sk-pageno" id="skPageNo"></span><button type="button" class="sk-b" data-on-click="skDelPage" title="Delete this page" aria-label="Delete page">&#128465;&#xFE0E;<small>Page</small></button>`
+    + `<select data-on-change="skSetBg" data-args-change='["$el"]' aria-label="Page background">${bgOpts}</select></div>`
+    + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skZoomStep" data-arg-click="-1" aria-label="Zoom out">&minus;</button><button type="button" class="sk-b" data-on-click="skZoomFit" title="Fit width" aria-label="Fit width">&#8596;&#xFE0E;</button><button type="button" class="sk-b" data-on-click="skZoomStep" data-arg-click="1" aria-label="Zoom in">+</button></div>`
+    + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skExportPng" title="Save this page as a picture">PNG</button><button type="button" class="sk-b" data-on-click="skExportPdf" title="Save every page as one PDF">PDF</button></div><span class="sk-status" id="skStatus"></span>`;
+}
+function skUpdateDot(){
+  const d = document.getElementById('skDot'); if(!d || !sk) return;
+  const t = sk.tool, px = Math.min(30, Math.max(4, sk.widths[t] * sk.k0 * sk.zoom));
+  d.style.width = d.style.height = px + 'px';
+  d.style.background = t === 'er' ? 'transparent' : sk.colors[t];
+  d.style.border = t === 'er' ? '1.5px solid var(--ink-soft)' : 'none';
+  d.style.opacity = t === 'hl' ? '0.5' : '1';
+}
+function skSyncBtns(){
+  if(!sk) return;
+  const u = document.getElementById('skUndoBtn'), r = document.getElementById('skRedoBtn');
+  if(u) u.disabled = !sk.undo.length;
+  if(r) r.disabled = !sk.redo.length;
+}
+function skUpdatePageNo(){
+  const el = document.getElementById('skPageNo');
+  if(el && sk) el.textContent = (sk.curPage + 1) + ' / ' + sk.doc.pages.length;
+}
+function skTool(k){
+  if(!sk || !SK_TOOLS[k]) return;
+  sk.tool = k; skRefreshBar(); skCfgSave();
+}
+function skColor(c){
+  if(!sk || sk.tool === 'er' || !SK_HEX_RE.test(c)) return;
+  sk.colors[sk.tool] = c; skRefreshBar(); skCfgSave();
+}
+function skColorLive(el){
+  if(!sk || sk.tool === 'er' || !el || !SK_HEX_RE.test(el.value)) return;
+  sk.colors[sk.tool] = el.value; skUpdateDot();
+}
+function skColorDone(el){
+  if(!sk || sk.tool === 'er' || !el || !SK_HEX_RE.test(el.value)) return;
+  const c = el.value.toLowerCase();
+  sk.colors[sk.tool] = c;
+  const all = SK_COLORS.concat(SK_HL_COLORS);
+  if(!all.includes(c)) sk.recent = [c, ...sk.recent.filter(x => x !== c)].slice(0, 8);
+  skRefreshBar(); skCfgSave();
+}
+function skWidth(el){
+  if(!sk || !el) return;
+  const cfg = SK_TOOLS[sk.tool], v = Number(el.value);
+  if(!Number.isFinite(v)) return;
+  sk.widths[sk.tool] = Math.min(cfg.max, Math.max(cfg.min, v));
+  skUpdateDot(); skCfgSave();
+}
+function skToggleFinger(){ if(!sk) return; sk.finger = !sk.finger; skRefreshBar(); skCfgSave(); }
+function skSetBg(el){
+  if(!sk || !el || !Object.prototype.hasOwnProperty.call(SK_BGS, el.value)) return;
+  sk.doc.bg = el.value; skRerenderVisible(); skDirty();
+}
+
+// ---- pages: layout, lazy canvases ----
+function skBuildPages(){
+  const s = sk;
+  if(s.io){ s.io.disconnect(); s.io = null; }
+  s.pagesEl.textContent = '';
+  s.pageEls = s.doc.pages.map((_, i) => {
+    const el = document.createElement('div');
+    el.className = 'sk-page'; el.dataset.i = String(i);
+    s.pagesEl.appendChild(el);
+    return el;
+  });
+  if(s.curPage >= s.pageEls.length) s.curPage = s.pageEls.length - 1;
+  skLayout();
+  if(typeof IntersectionObserver === 'function'){
+    s.io = new IntersectionObserver(es => {
+      if(sk !== s) return;
+      for(const en of es){
+        const el = en.target;
+        if(en.isIntersecting) skShowPage(el);
+        else if(!(s.cur && s.cur.el === el)){ const cv = el.firstElementChild; if(cv){ cv.width = cv.height = 0; el.removeChild(cv); } }
+      }
+    }, { root: s.scroller, rootMargin: '60% 0px 60% 0px' });
+    s.pageEls.forEach(el => s.io.observe(el));
+  } else {
+    s.pageEls.forEach(skShowPage);
+  }
+  skUpdatePageNo();
+}
+function skLayout(){
+  const s = sk; if(!s) return;
+  s.k0 = Math.max(200, s.scroller.clientWidth - 24) / s.doc.pw;
+  const w = s.doc.pw * s.k0 * s.zoom, h = s.doc.ph * s.k0 * s.zoom;
+  for(const el of s.pageEls){ el.style.width = w + 'px'; el.style.height = h + 'px'; }
+  skUpdateDot();
+}
+function skBacking(cssW, cssH){
+  let bs = Math.min(window.devicePixelRatio || 1, 2.5);
+  if(cssW * cssH * bs * bs > SK_MAX_PIXELS) bs = Math.sqrt(SK_MAX_PIXELS / (cssW * cssH));
+  return bs;
+}
+function skShowPage(el){
+  const s = sk; if(!s) return;
+  const pi = Number(el.dataset.i);
+  if(!s.doc.pages[pi]) return;
+  let cv = el.firstElementChild;
+  if(!cv){ cv = document.createElement('canvas'); el.appendChild(cv); }
+  const cssW = parseFloat(el.style.width) || el.clientWidth || 1, cssH = parseFloat(el.style.height) || el.clientHeight || 1;
+  const bs = skBacking(cssW, cssH);
+  cv.width = Math.max(1, Math.round(cssW * bs)); cv.height = Math.max(1, Math.round(cssH * bs));
+  let ctx = null;
+  try{ ctx = cv.getContext('2d', { desynchronized: true }); }catch(e){}
+  if(!ctx) ctx = cv.getContext('2d');
+  if(ctx) skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw);
+}
+function skRerenderVisible(){
+  const s = sk; if(!s) return;
+  for(const el of s.pageEls) if(el.firstElementChild) skShowPage(el);
+}
+function skScheduleRerender(){
+  const s = sk; if(!s) return;
+  clearTimeout(s.rerender);
+  s.rerender = setTimeout(() => { if(sk === s && !s.cur) skRerenderVisible(); }, 200);
+}
+function skOnScroll(){
+  const s = sk; if(!s || s.raf) return;
+  s.raf = requestAnimationFrame(() => {
+    s.raf = 0; if(sk !== s) return;
+    const r = s.scroller.getBoundingClientRect(), mid = r.top + r.height / 2;
+    let best = 0, bd = Infinity;
+    s.pageEls.forEach((el, i) => {
+      const b = el.getBoundingClientRect();
+      const d = mid < b.top ? b.top - mid : mid > b.bottom ? mid - b.bottom : 0;
+      if(d < bd){ bd = d; best = i; }
+    });
+    if(best !== s.curPage){ s.curPage = best; skUpdatePageNo(); }
+  });
+}
+function skSetZoom(z, ax, ay, panX, panY){
+  const s = sk; if(!s) return;
+  z = Math.min(SK_ZMAX, Math.max(SK_ZMIN, z));
+  const sc = s.scroller, ratio = z / s.zoom;
+  const sl = sc.scrollLeft + ax, st = sc.scrollTop + ay;
+  s.zoom = z; skLayout();
+  sc.scrollLeft = sl * ratio - ax - (panX || 0);
+  sc.scrollTop = st * ratio - ay - (panY || 0);
+  skScheduleRerender();
+}
+function skZoomStep(dir){
+  const s = sk; if(!s) return;
+  skSetZoom(s.zoom * (Number(dir) > 0 ? 1.25 : 0.8), s.scroller.clientWidth / 2, s.scroller.clientHeight / 2);
+}
+function skZoomFit(){
+  const s = sk; if(!s) return;
+  skSetZoom(1, s.scroller.clientWidth / 2, s.scroller.clientHeight / 2);
+  s.scroller.scrollLeft = 0;
+}
+
+// ---- undo / redo (a snapshot is a copy of the page -> strokes lists; strokes themselves are shared) ----
+function skSnap(){ return { pages: sk.doc.pages.map(p => ({ s: p.s.slice() })) }; }
+function skPushUndo(){
+  const s = sk;
+  s.undo.push(skSnap());
+  if(s.undo.length > 80) s.undo.shift();
+  s.redo.length = 0;
+  skSyncBtns();
+}
+function skRestore(snap){
+  const s = sk, same = snap.pages.length === s.doc.pages.length;
+  s.doc.pages = snap.pages.map(p => ({ s: p.s.slice() }));
+  if(same) skRerenderVisible(); else skBuildPages();
+  skSyncBtns(); skUpdatePageNo(); skDirty();
+}
+function skUndo(){ const s = sk; if(!s || s.cur || !s.undo.length) return; s.redo.push(skSnap()); skRestore(s.undo.pop()); }
+function skRedo(){ const s = sk; if(!s || s.cur || !s.redo.length) return; s.undo.push(skSnap()); skRestore(s.redo.pop()); }
+function skAddPage(){
+  const s = sk; if(!s || s.cur) return;
+  if(s.doc.pages.length >= SK_MAX_PAGES){ alert('This notebook already has ' + SK_MAX_PAGES + ' pages.'); return; }
+  skPushUndo();
+  const at = s.curPage + 1;
+  s.doc.pages.splice(at, 0, { s: [] });
+  s.curPage = at;
+  skBuildPages(); skDirty();
+  const el = s.pageEls[at]; if(el) s.scroller.scrollTop = el.offsetTop - 8;
+}
+function skDelPage(){
+  const s = sk; if(!s || s.cur) return;
+  const n = s.doc.pages.length, at = s.curPage;
+  const msg = n === 1 ? 'Clear everything on this page? (Undo brings it back.)' : 'Delete page ' + (at + 1) + '? (Undo brings it back.)';
+  if(!confirm(msg)) return;
+  skPushUndo();
+  if(n === 1) s.doc.pages[0].s = []; else s.doc.pages.splice(at, 1);
+  if(s.curPage >= s.doc.pages.length) s.curPage = s.doc.pages.length - 1;
+  skBuildPages(); skDirty();
+}
+
+// ---- pointer input ----
+function skAttach(sc){
+  sc.addEventListener('pointerdown', skDown);
+  sc.addEventListener('pointermove', skMove);
+  sc.addEventListener('pointerup', skUp);
+  sc.addEventListener('pointercancel', skUp);
+  sc.addEventListener('contextmenu', e => e.preventDefault());   // the S Pen button / a right click must not open a menu
+  sc.addEventListener('scroll', skOnScroll, { passive: true });
+  sc.addEventListener('wheel', e => {
+    if(!e.ctrlKey || !sk) return;
+    e.preventDefault();
+    const r = sc.getBoundingClientRect();
+    skSetZoom(sk.zoom * (e.deltaY < 0 ? 1.1 : 0.9), e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+}
+function skDown(e){
+  const s = sk; if(!s) return;
+  const pt = e.pointerType || 'mouse';
+  if(pt === 'pen') s.lastPen = e.timeStamp;
+  if(pt === 'touch'){
+    if(s.cur && s.cur.pt !== 'touch') return;                 // the pen is writing: a resting palm is ignored
+    if(e.timeStamp - s.lastPen < 600){ e.preventDefault(); return; }   // the pen is hovering / just lifted: that touch is the hand
+    if((e.width || 0) > 45 || (e.height || 0) > 45) return;   // a very large contact area is a palm, not a finger
+    if(s.finger && !s.cur && s.touches.size === 0){ skBegin(e); return; }
+    if(s.cur) skCancelStroke();                               // a second finger: that was a pinch, not a stroke
+    skTouchDown(e);
+    return;
+  }
+  if(pt === 'mouse' && e.button !== 0 && e.button !== 2) return;
+  if(s.cur) return;
+  skBegin(e);
+}
+function skMove(e){
+  const s = sk; if(!s) return;
+  const pt = e.pointerType || 'mouse';
+  if(pt === 'pen') s.lastPen = e.timeStamp;
+  const cur = s.cur;
+  if(cur && cur.pid === e.pointerId){
+    e.preventDefault();
+    if(cur.erase) skEraseAt(cur, e);
+    else { skAddPts(cur, e); skScheduleLive(cur); }
+    return;
+  }
+  if(pt === 'touch' && s.touches.has(e.pointerId)) skTouchMove(e);
+}
+function skUp(e){
+  const s = sk; if(!s) return;
+  const pt = e.pointerType || 'mouse';
+  if(pt === 'pen') s.lastPen = e.timeStamp;
+  if(s.cur && s.cur.pid === e.pointerId){ skEnd(s.cur); return; }
+  if(pt === 'touch' && s.touches.has(e.pointerId)) skTouchUp(e);
+}
+function skBegin(e){
+  const s = sk;
+  const pageEl = e.target && e.target.closest ? e.target.closest('.sk-page') : null;
+  if(!pageEl) return;                                       // the grey margin between pages
+  const pt = e.pointerType || 'mouse';
+  if(!pageEl.firstElementChild) skShowPage(pageEl);
+  const cv = pageEl.firstElementChild; if(!cv) return;
+  e.preventDefault();
+  try{ s.scroller.setPointerCapture(e.pointerId); }catch(err){}
+  const erase = s.tool === 'er' || ((pt === 'pen' || pt === 'mouse') && (e.buttons & 34) !== 0);   // pen side button / eraser end / right click
+  const cur = { pid: e.pointerId, pt, pi: Number(pageEl.dataset.i), el: pageEl, cv, erase, stroke: null, snap: null, ctx: null, raf: 0, undoDone: false, removedAny: false, lx: null, ly: null, bb: null };
+  s.cur = cur;
+  if(erase){
+    skEraseAt(cur, e);
+  } else {
+    cur.ctx = cv.getContext('2d');
+    cur.snap = document.createElement('canvas'); cur.snap.width = cv.width; cur.snap.height = cv.height;
+    cur.snap.getContext('2d').drawImage(cv, 0, 0);
+    cur.stroke = { k: s.tool, c: s.colors[s.tool], w: s.widths[s.tool], p: [] };
+    skAddPts(cur, e);
+    skScheduleLive(cur);
+  }
+}
+function skEvPoints(e){
+  const list = (e.type === 'pointermove' && typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
+  return list && list.length ? list : [e];
+}
+function skAddPts(cur, e){
+  const s = sk, rect = cur.el.getBoundingClientRect(), k = s.doc.pw / rect.width, st = cur.stroke, p = st.p;
+  const min2 = (0.8 * k) * (0.8 * k);
+  for(const ev of skEvPoints(e)){
+    const x = (ev.clientX - rect.left) * k, y = (ev.clientY - rect.top) * k;
+    const pr = cur.pt === 'pen' ? (ev.pressure > 0 ? ev.pressure : 0.5) : 0.5;
+    if(p.length){ const q = p[p.length - 1], dx = x - q[0], dy = y - q[1]; if(dx * dx + dy * dy < min2) continue; }
+    p.push([Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(pr * 100) / 100]);
+    if(!cur.bb) cur.bb = [x, y, x, y];
+    else { if(x < cur.bb[0]) cur.bb[0] = x; if(y < cur.bb[1]) cur.bb[1] = y; if(x > cur.bb[2]) cur.bb[2] = x; if(y > cur.bb[3]) cur.bb[3] = y; }
+  }
+}
+function skScheduleLive(cur){
+  if(cur.raf) return;
+  cur.raf = requestAnimationFrame(() => { cur.raf = 0; skLiveDraw(cur); });
+}
+function skLiveDraw(cur){
+  if(!cur.snap || !cur.bb || !sk) return;
+  const ctx = cur.ctx, cv = cur.cv, s = cv.width / sk.doc.pw, st = cur.stroke;
+  const pad = (st.w * 1.6 + 3) * s;
+  const x0 = Math.max(0, Math.floor(cur.bb[0] * s - pad)), y0 = Math.max(0, Math.floor(cur.bb[1] * s - pad));
+  const x1 = Math.min(cv.width, Math.ceil(cur.bb[2] * s + pad)), y1 = Math.min(cv.height, Math.ceil(cur.bb[3] * s + pad));
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+  ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
+  ctx.drawImage(cur.snap, 0, 0);
+  skDrawStroke(ctx, st, s);
+  ctx.restore();
+}
+function skEnd(cur){
+  const s = sk;
+  s.cur = null;
+  cancelAnimationFrame(cur.raf); cur.raf = 0;
+  skHideRing();
+  try{ s.scroller.releasePointerCapture(cur.pid); }catch(err){}
+  if(cur.erase){
+    if(cur.removedAny){ skRenderPageNow(cur.pi); skDirty(); }
+    return;
+  }
+  const st = cur.stroke;
+  if(st && st.p.length){
+    skLiveDraw(cur);
+    skPushUndo();
+    s.doc.pages[cur.pi].s.push(st);
+    skDirty();
+  }
+  if(cur.snap){ cur.snap.width = cur.snap.height = 0; cur.snap = null; }
+}
+function skCancelStroke(){
+  const s = sk, cur = s && s.cur; if(!cur) return;
+  s.cur = null; cancelAnimationFrame(cur.raf); skHideRing();
+  if(cur.snap){
+    if(!cur.erase){ const ctx = cur.cv.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cur.cv.width, cur.cv.height); ctx.drawImage(cur.snap, 0, 0); }
+    cur.snap.width = cur.snap.height = 0;
+  }
+  if(cur.erase && cur.removedAny){ skRenderPageNow(cur.pi); skDirty(); }
+}
+function skRenderPageNow(pi){
+  const s = sk, el = s && s.pageEls[pi], cv = el && el.firstElementChild;
+  if(!cv) return;
+  const ctx = cv.getContext('2d');
+  skPaintPage(ctx, s.doc, pi, cv.width / s.doc.pw);
+}
+function skHideRing(){ if(sk && sk.ring) sk.ring.style.display = 'none'; }
+function skEraseAt(cur, e){
+  const s = sk, rect = cur.el.getBoundingClientRect(), k = s.doc.pw / rect.width, r = s.widths.er / 2;
+  const strokes = s.doc.pages[cur.pi].s;
+  let removed = false;
+  const test = (x, y) => {
+    for(let i = strokes.length - 1; i >= 0; i--){
+      if(skHit(strokes[i], x, y, r)){
+        if(!cur.undoDone){ skPushUndo(); cur.undoDone = true; }
+        strokes.splice(i, 1); removed = true;
+      }
+    }
+  };
+  let lastEv = e;
+  for(const ev of skEvPoints(e)){
+    const x = (ev.clientX - rect.left) * k, y = (ev.clientY - rect.top) * k;
+    if(cur.lx !== null){   // a fast swipe must not jump over a stroke: test along the way
+      const dx = x - cur.lx, dy = y - cur.ly, steps = Math.min(40, Math.ceil(Math.hypot(dx, dy) / Math.max(1, r / 2)));
+      for(let i = 1; i < steps; i++) test(cur.lx + dx * i / steps, cur.ly + dy * i / steps);
+    }
+    test(x, y);
+    cur.lx = x; cur.ly = y; lastEv = ev;
+  }
+  const d = (s.widths.er / k) ;
+  const ring = s.ring;
+  ring.style.width = ring.style.height = d + 'px';
+  ring.style.left = lastEv.clientX + 'px'; ring.style.top = lastEv.clientY + 'px';
+  ring.style.display = 'block';
+  if(removed){
+    cur.removedAny = true;
+    if(!cur.raf) cur.raf = requestAnimationFrame(() => { cur.raf = 0; if(sk) skRenderPageNow(cur.pi); });
+  }
+}
+
+// ---- fingers: scroll, pan, pinch-zoom ----
+function skTouchDown(e){
+  const s = sk;
+  try{ s.scroller.setPointerCapture(e.pointerId); }catch(err){}
+  s.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  cancelAnimationFrame(s.fling);
+  s.g = null;
+  s.pan = (!s.finger && s.touches.size === 1) ? { x: e.clientX, y: e.clientY, t: e.timeStamp, vx: 0, vy: 0 } : null;
+}
+function skTouchMove(e){
+  const s = sk, sc = s.scroller, t = s.touches.get(e.pointerId);
+  const px = t.x, py = t.y;
+  t.x = e.clientX; t.y = e.clientY;
+  if(s.touches.size === 1 && s.pan){
+    const dx = e.clientX - px, dy = e.clientY - py, dt = e.timeStamp - s.pan.t;
+    sc.scrollLeft -= dx; sc.scrollTop -= dy;
+    if(dt > 0){ s.pan.vx = 0.7 * s.pan.vx + 0.3 * (dx / dt); s.pan.vy = 0.7 * s.pan.vy + 0.3 * (dy / dt); }
+    s.pan.t = e.timeStamp;
+  } else if(s.touches.size === 2){
+    const [a, b] = Array.from(s.touches.values());
+    const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    if(s.g && s.g.d > 0){
+      const r = sc.getBoundingClientRect();
+      skSetZoom(s.zoom * d / s.g.d, mx - r.left, my - r.top, mx - s.g.mx, my - s.g.my);
+    }
+    s.g = { mx, my, d };
+  }
+}
+function skTouchUp(e){
+  const s = sk;
+  s.touches.delete(e.pointerId);
+  try{ s.scroller.releasePointerCapture(e.pointerId); }catch(err){}
+  s.g = null;
+  if(s.touches.size === 0){
+    if(s.pan && e.type === 'pointerup' && Math.hypot(s.pan.vx, s.pan.vy) > 0.15) skFling(s.pan.vx, s.pan.vy);
+    s.pan = null;
+  } else if(s.touches.size === 1 && !s.finger){
+    const t = Array.from(s.touches.values())[0];
+    s.pan = { x: t.x, y: t.y, t: e.timeStamp, vx: 0, vy: 0 };
+  }
+}
+function skFling(vx, vy){
+  const s = sk, sc = s.scroller;
+  let last = performance.now();
+  const step = now => {
+    if(sk !== s) return;
+    const dt = Math.min(50, now - last); last = now;
+    sc.scrollLeft -= vx * dt; sc.scrollTop -= vy * dt;
+    const f = Math.pow(0.94, dt / 16); vx *= f; vy *= f;
+    if(Math.hypot(vx, vy) > 0.03) s.fling = requestAnimationFrame(step);
+  };
+  s.fling = requestAnimationFrame(step);
+}
+
+// ---- export ----
+async function skExportPng(){
+  const s = sk; if(!s) return;
+  const pi = s.curPage, doc = s.doc, title = s.title;
+  const cv = skRenderToCanvas(doc, pi, 2000);
+  const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+  cv.width = cv.height = 0;
+  if(!blob){ alert("Couldn't make the picture."); return; }
+  await downloadBlob(blob, safeExportFilename(title + ' p' + (pi + 1), '.png'));
+}
+async function skExportPdf(){
+  const s = sk; if(!s) return;
+  const doc = s.doc, title = s.title;
+  skStatus('Making PDF\u2026');
+  try{
+    const PL = await loadPdfLib();
+    const pdf = await PL.PDFDocument.create();
+    const wide = doc.pw > doc.ph, PW = wide ? 842 : 595, PH = wide ? 595 : 842;
+    for(let i = 0; i < doc.pages.length; i++){
+      const cv = skRenderToCanvas(doc, i, 1800);
+      const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.92));
+      cv.width = cv.height = 0;
+      if(!blob) throw new Error('page ' + (i + 1) + ' could not be drawn');
+      const img = await pdf.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+      pdf.addPage([PW, PH]).drawImage(img, { x: 0, y: 0, width: PW, height: PH });
+    }
+    const bytes = await pdf.save();
+    skStatus('');
+    await downloadBlob(new Blob([bytes], { type: 'application/pdf' }), safeExportFilename(title, '.pdf'));
+  }catch(err){
+    skStatus('');
+    alert("Couldn't make the PDF: " + ((err && err.message) || 'unknown error'));
+  }
+}
+
+// ---- creating one ----
+function chooseSketchTemplate(kind){
+  const wide = kind === 'wide';
+  pendingFile = new File([skNewDocBlob(wide)], 'Handwriting.json', { type:'application/json' });
+  pendingType = 'sketch'; pendingBlankNote = false; pendingNoteTemplate = null;
+  document.getElementById('fbtn').textContent = 'Choose a file\u2026';
+  document.getElementById('fbtn').classList.remove('has-file');
+  document.querySelectorAll('#tplGrid .tpl-btn').forEach(b => b.classList.toggle('active', b.dataset.tpl === 'sketch-' + kind));
+  const ti = document.getElementById('ttitle'), title = 'Handwriting \u2013 ' + new Date().toLocaleDateString();
+  if(!ti.value.trim() || ti.value === lastAutoTitle) ti.value = title;
+  lastAutoTitle = title;
+  document.getElementById('saveBtn').disabled = false;
+  document.getElementById('coverField').style.display = 'block';
+}
+async function quickNewSketch(wide){
+  const item = {
+    id: Date.now() + '-' + Math.random().toString(36).slice(2),
+    title: 'Handwriting \u2013 ' + new Date().toLocaleDateString(), category: 'Uncategorized', type: 'sketch',
+    content: skNewDocBlob(!!wide), mime: 'application/json', addedAt: Date.now(), updatedAt: Date.now(), progress: null
+  };
+  try{ await put(item); }
+  catch(err){
+    alert(isQuotaError(err) ? "Your device's storage is full, so this couldn't be saved. Free up space, remove a few items from your shelf, or export a backup — then try again." : "Couldn't create a new handwriting page — please try again.");
+    return;
+  }
+  render();
+  await openReader(item.id);
+}
+
+// ============================================================================
 // Event dispatcher (v1.51.4) — replaces every inline onclick/onchange/oninput/
 // onkeydown attribute so the CSP can drop 'unsafe-inline' from script-src.
 //
@@ -11436,7 +12251,8 @@ const UI_ACTIONS = Object.freeze({
   toggleDeepSearch, toggleFindBar, toggleFindCase, toggleHeadingAtLine,
   toggleHighlightAtSelection, toggleStyleMenu, applyTextStyle, applyCustomStyle, applyLineColor, toggleIndexPanel, toggleLoopAudio, toggleMarkdownHelp, toggleOutlinePanel,
   toggleSelectMode, toggleSettingsPanel, toggleShelfPlay, toggleShelfView, toggleAllCats, toggleSortMode,
-  toggleStrikeAtSelection, undoDelete, undoEdit, undoTableChange, quickBackup
+  toggleStrikeAtSelection, undoDelete, undoEdit, undoTableChange, quickBackup,
+  chooseSketchTemplate, skTool, skColor, skColorLive, skColorDone, skWidth, skUndo, skRedo, skToggleFinger, skSetBg, skAddPage, skDelPage, skZoomStep, skZoomFit, skExportPng, skExportPdf
 });
 (function installUiDispatcher(){
   const SELECTORS = {
