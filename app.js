@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.88.2';
+const APP_VERSION = '1.88.3';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -10728,6 +10728,7 @@ function buildStaticCommands(){
                          { id:'ext-rm-on-del', icon:'&#128465;&#65039;', label:'Folder sync: also remove items whose file I delete \u2014 turn '+(prefs.extRemoveOnDelete ? 'off' : 'on'), hint: prefs.extRemoveOnDelete ? 'on' : 'off', action: ()=>toggleExtRemoveOnDelete() },
                          ...(Object.keys(extIgnMap()).length ? [{ id:'ext-forget-removed', icon:'&#8634;', label:'Bring back files I removed from the shelf', hint: Object.keys(extIgnMap()).length+' still in the folder', action: ()=>extForgetRemoved() }] : []),
                          { id:'ext-sync', icon:'&#128260;', label: extAllRoots().length > 1 ? 'Sync all notes folders now' : 'Sync notes folder now', hint: extAllRoots().map(r=>r.name).join(', '), action: ()=>extSync(true).catch(e=>extAlert('Sync failed: ' + ((e && e.message) || e))) },
+                         { id:'ext-skip', icon:'&#128683;', label:'Folders to skip when syncing\u2026', hint: (Array.isArray(prefs.extSkip) && prefs.extSkip.length) ? prefs.extSkip.join(', ') : 'none set', action: ()=>extEditSkip() },
                          ...extAllRoots().map(r => ({ id:'ext-unlink-'+r.id, icon:'&#128279;', label: extAllRoots().length > 1 ? 'Unlink notes folder \u201c'+r.name+'\u201d' : 'Unlink notes folder', hint:'keeps files on disk', action: ()=>extUnlinkOne(r.id) }))] : [])
     ] : []),
     { id:'quick-backup', icon:'&#128190;', label:'Save backup now', hint: authMode === 'passcode' ? 'uses your shelf passcode' : 'no passcode: plain file', action: ()=>quickBackup() },
@@ -10893,6 +10894,14 @@ let extRoot = null, extRootName = '', extSyncing = false, extSyncStart = 0;
 // from it carry no extRoot field); every further folder is an entry of extMore ({id, name, handle}) and its items
 // carry extRoot = that id. Category for items of a further folder is "<folder name> / <subfolder>".
 let extMore = [];
+function extEditSkip(){
+  const cur = Array.isArray(prefs.extSkip) ? prefs.extSkip.join(', ') : '';
+  const v = prompt('Folder names to skip when syncing, separated by commas (the name only, anywhere in the notes folder).\n\nAlways skipped: ' + EXT_SKIP_DEFAULT.join(', ') + '.\n\nLeave empty to skip nothing extra.', cur);
+  if(v === null) return;
+  prefs.extSkip = v.split(',').map(x => x.trim()).filter(Boolean).slice(0, 50);
+  putPrefs(prefs).catch(() => {});
+  extSay(prefs.extSkip.length ? 'Sync will skip: ' + prefs.extSkip.join(', ') : 'No extra folders skipped', 4000);
+}
 function extAllRoots(){ return (extRoot ? [{ id:'main', name: extRootName, handle: extRoot }] : []).concat(extMore); }
 function extHandleFor(id){ if(!id || id === 'main') return extRoot; const r = extMore.find(x => x.id === id); return r ? r.handle : null; }
 function extRootIdOf(m){ return (m && m.extRoot) || 'main'; }
@@ -10986,12 +10995,28 @@ async function extUnlink(){
   await extIdb('readwrite', st=>st.delete('root'));
   render();
 }
-async function extWalk(dir, prefix, out){
+// v1.88.3: a notes folder can be huge (project folders, extracted sites). The scan now skips folders that never hold notes
+// (node_modules and friends, plus any names you list under "Folders to skip when syncing"), stops at 12 levels, reports
+// progress through st.tick and can be stopped (extCancel).
+const EXT_SKIP_DEFAULT = ['node_modules', '__pycache__', 'site-packages', 'venv', '$recycle.bin', 'system volume information'];
+let extCancel = false;
+function extSkipSet(){
+  const mine = Array.isArray(prefs.extSkip) ? prefs.extSkip : [];
+  return new Set(EXT_SKIP_DEFAULT.concat(mine).map(x => String(x).trim().toLowerCase()).filter(Boolean));
+}
+async function extWalk(dir, prefix, out, st){
+  st = st || { dirs: 0, skip: extSkipSet(), tick: null };
+  st.dirs++;
+  if(prefix.split('/').length > 13) return;   // 12 levels down is far beyond any notes folder
+  let seen = 0;
   for await (const [name, h] of dir.entries()){
+    if(extCancel) throw Object.assign(new Error('Sync stopped.'), { extCancelled: true });
     if(name.startsWith('.')) continue; // .obsidian, .git, .trash …
-    if(h.kind === 'directory') await extWalk(h, prefix+name+'/', out);
+    if(h.kind === 'directory'){ if(!st.skip.has(name.toLowerCase())) await extWalk(h, prefix+name+'/', out, st); }
     else if(/\.(md|pdf)$/i.test(name)) out.push({ path: prefix+name, handle: h });
+    if(st.tick && (++seen % 20) === 0) st.tick(st.dirs, out.length);
   }
+  if(st.tick) st.tick(st.dirs, out.length);
 }
 async function extFileHandle(path, create, rootId){
   const parts = path.split('/'); let d = extHandleFor(rootId);
@@ -11235,10 +11260,13 @@ async function extIsGone(path, rootId){
 // One folder (v1.77.0: the body of the old extSync). Only items that belong to this folder are looked at.
 async function extSyncRoot(root, interactive){
   const n = { added:0, updated:0, moved:0, adopted:0, unlinked:0, removed:0 }, addedNames = [];
+  let lastSay = 0;
+  const say = txt => { if(interactive && Date.now() - lastSay > 150){ lastSay = Date.now(); extSay(txt + '\nTap this message to stop.'); } };
+  const step = (what, i, of) => { if(extCancel) throw Object.assign(new Error('Sync stopped.'), { extCancelled: true }); say(`${what} \u201c${root.name}\u201d: ${i}/${of}\u2026`); };
   const rootTag = root.id === 'main' ? null : root.id, tagFld = rootTag ? { extRoot: rootTag } : {};
   let total = 0;
   try{
-    const allFiles = []; await extWalk(root.handle, '', allFiles);
+    const allFiles = []; await extWalk(root.handle, '', allFiles, { dirs: 0, skip: extSkipSet(), tick: (d, f) => say(`Scanning \u201c${root.name}\u201d\u2026 ${d} folders, ${f} notes / PDFs found.`) });
     const files = allFiles.filter(f=>!/\.pdf$/i.test(f.path)), pdfFiles = allFiles.filter(f=>/\.pdf$/i.test(f.path));
     total = files.length;
     const all = await getAll();
@@ -11246,7 +11274,9 @@ async function extSyncRoot(root, interactive){
     const onDisk = new Set(allFiles.map(f=>f.path));
     if(allFiles.length) extIgnPrune(root.id, onDisk);   // v1.78.0: an empty listing never clears the ignore list
     const fresh = [];
+    let fi = 0;
     for(const f of files){
+      step('Reading', fi++, files.length);
       const file = await f.handle.getFile(); const cur = byPath.get(f.path);
       if(cur){
         if(cur.extMtime !== file.lastModified){
@@ -11277,7 +11307,9 @@ async function extSyncRoot(root, interactive){
       }
     }
     const adoptPairs = extPairAdopt(cands, left);
+    let ai = 0;
     for(const f of fresh){
+      step('Adding', ai++, fresh.length);
       const o = pairs.get(f.path);
       if(o){                                   // renamed or moved
         const m = o.meta, upd = { extPath:f.path, extMtime:f.file.lastModified };
@@ -11302,7 +11334,9 @@ async function extSyncRoot(root, interactive){
     }
     // ---- PDFs in the folder (v1.74.0): shown on the shelf, refreshed when the file changes, never matched by text ----
     const pdfFresh = [];
+    let pi = 0;
     for(const f of pdfFiles){
+      step('Checking PDFs in', pi++, pdfFiles.length);
       const file = await f.handle.getFile(), cur = byPath.get(f.path);
       if(cur){
         if(cur.type === 'pdf' && cur.extMtime !== file.lastModified){
@@ -11313,7 +11347,9 @@ async function extSyncRoot(root, interactive){
     }
     const pdfOrphans = orphanMetas.filter(m=>m.type === 'pdf'), pdfUsed = new Set();
     const baseOf = p=>p.split('/').pop().toLowerCase();
+    let pj = 0;
     for(const f of pdfFresh){
+      step('Adding PDFs from', pj++, pdfFresh.length);
       const sz = f.file.size;
       const hit = pdfOrphans.find(o=>!pdfUsed.has(o) && o.extSize === sz && baseOf(o.extPath) === baseOf(f.path))
                || pdfOrphans.find(o=>!pdfUsed.has(o) && o.extSize === sz && o.extMtime === f.file.lastModified);
@@ -11369,7 +11405,7 @@ async function extSyncRoot(root, interactive){
       if(n.removed) extra.push(`${n.removed} removed (file deleted in the folder)`);
       return `Notes folder \"${root.name}\": ${n.added} added, ${n.updated} updated${extra.length ? ', '+extra.join(', ') : ''}, ${total} notes and ${pdfFiles.length} PDFs in total.${addedNames.length ? '\n\nAdded: ' + addedNames.slice(0, 6).join(', ') + (addedNames.length > 6 ? ', \u2026' : '') : ''}`;
     }
-  }catch(e){ if(interactive) return `Notes folder \"${root.name}\": sync failed: ${e.message}`; }
+  }catch(e){ if(e && e.extCancelled){ if(interactive) return `Notes folder \u201c${root.name}\u201d: sync stopped. Whatever was already read was kept; nothing else was added.`; return; } if(interactive) return `Notes folder \"${root.name}\": sync failed: ${e.message}`; }
   return null;
 }
 // All linked folders, one after the other. Permission is asked for every folder first, while the tap that started
@@ -11382,7 +11418,7 @@ function extSay(msg, ms){
   if(!extSayEl){
     extSayEl = document.createElement('div'); extSayEl.setAttribute('role', 'status');
     Object.assign(extSayEl.style, { position:'fixed', left:'50%', bottom:'60px', transform:'translateX(-50%)', maxWidth:'88vw', background:'#222', color:'#fff', padding:'10px 16px', borderRadius:'10px', zIndex:'9999', fontSize:'14px', lineHeight:'1.4', whiteSpace:'pre-wrap', boxShadow:'0 4px 18px rgba(0,0,0,.35)', cursor:'pointer' });
-    extSayEl.addEventListener('click', () => extSayHide());
+    extSayEl.addEventListener('click', () => { if(extSyncing){ extCancel = true; extSay('Stopping\u2026'); } else extSayHide(); });
     document.body.appendChild(extSayEl);
   }
   clearTimeout(extSayTimer); extSayEl.textContent = msg; extSayEl.style.display = 'block';
@@ -11430,7 +11466,7 @@ async function extSync(interactive){
       else if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: permission was not granted (it is "${st}"), skipped. Run Sync again to allow it.`);
     }
     if(ready.length){
-      extSyncing = true; extSyncStart = Date.now();
+      extSyncing = true; extSyncStart = Date.now(); extCancel = false;
       try{
         for(const root of ready){ if(interactive) extSay(`Reading \u201c${root.name}\u201d\u2026`); const m = await extSyncRoot(root, interactive); if(m) msgs.push(m); }
       } finally { extSyncing = false; }
