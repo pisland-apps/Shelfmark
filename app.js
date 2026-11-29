@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.88.4';
+const APP_VERSION = '1.88.5';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -11446,7 +11446,7 @@ async function extSync(interactive){
   const ready = [], msgs = [];
   // v1.88.4: every step that waits on the browser / the disk can be given up on: tapping the banner stops the sync at ANY
   // point (even inside a call that never returns), and when a step stalls the banner names it ("listing Ai APP/").
-  let watchdog = 0, stopped = false;
+  let watchdog = 0, stopped = false, repick = false;
   const aborted = new Promise(r => { extAbortFn = () => { stopped = true; r('aborted'); }; });
   const guard = p => Promise.race([p, aborted]);
   extCancel = false; extStartAt = Date.now(); extSetStage('starting');
@@ -11462,6 +11462,13 @@ async function extSync(interactive){
       try{ st = await guard(Promise.race([root.handle.queryPermission({ mode:'readwrite' }), new Promise(r => setTimeout(() => r('no answer'), EXT_QUERY_WAIT_MS))])); }
       catch(e){ st = 'error: ' + ((e && e.message) || e); }
       if(st === 'aborted') break;
+      if(st === 'no answer'){   // v1.88.5: the saved folder link no longer gets any answer from the browser (stale handle, drive asleep): asking again would only wait
+        if(interactive){
+          msgs.push(`Notes folder \u201c${root.name}\u201d: the browser is not answering for this folder, so the saved link to it has probably gone stale (a drive that was unplugged or asleep, or a revoked permission).`);
+          if(root.id === 'main') repick = true;
+        }
+        continue;
+      }
       if(interactive) extSay(`Notes folder \u201c${root.name}\u201d: access is "${st}"\u2026\nTap this message to stop.`);
       extSetStage(`asking for access to \u201c${root.name}\u201d (${st})`);
       let ok = false;
@@ -11493,7 +11500,14 @@ async function extSync(interactive){
     }
     if(stopped && interactive) msgs.push(`Sync stopped at: ${extStage}. Whatever was already read was kept.`);
   } finally { clearInterval(watchdog); extAbortFn = null; extCancel = stopped; if(interactive) extSayHide(); }
-  if(interactive && msgs.length) extAlert(msgs.join('\n\n'));
+  if(interactive && msgs.length){
+    if(repick){   // offer to pick the folder again right here: that makes a fresh link (the confirm click is the user gesture the picker needs)
+      const text = msgs.join('\n\n'), t0 = performance.now();
+      const yes = confirm(text + '\n\nPick the notes folder again now? (Items already on your shelf stay linked.)');
+      if(yes) await extPickFolder();
+      else if(performance.now() - t0 < 100) extSay(text + '\n\nUse Ctrl+K \u2192 "Change notes folder\u2026" to pick it again.', 25000);   // a suppressed box answers "no" at once
+    } else extAlert(msgs.join('\n\n'));
+  }
 }
 // ============================================================================
 // v1.85.0 — Handwriting notebook ("sketch" items): ink with an S Pen / stylus.
