@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.88.1';
+const APP_VERSION = '1.88.2';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -10727,7 +10727,7 @@ function buildStaticCommands(){
       ...(extAllRoots().length ? [{ id:'ext-add', icon:'&#10133;', label:'Add another notes folder\u2026', hint:'link more than one folder', action: ()=>extAddFolder() },
                          { id:'ext-rm-on-del', icon:'&#128465;&#65039;', label:'Folder sync: also remove items whose file I delete \u2014 turn '+(prefs.extRemoveOnDelete ? 'off' : 'on'), hint: prefs.extRemoveOnDelete ? 'on' : 'off', action: ()=>toggleExtRemoveOnDelete() },
                          ...(Object.keys(extIgnMap()).length ? [{ id:'ext-forget-removed', icon:'&#8634;', label:'Bring back files I removed from the shelf', hint: Object.keys(extIgnMap()).length+' still in the folder', action: ()=>extForgetRemoved() }] : []),
-                         { id:'ext-sync', icon:'&#128260;', label: extAllRoots().length > 1 ? 'Sync all notes folders now' : 'Sync notes folder now', hint: extAllRoots().map(r=>r.name).join(', '), action: ()=>extSync(true) },
+                         { id:'ext-sync', icon:'&#128260;', label: extAllRoots().length > 1 ? 'Sync all notes folders now' : 'Sync notes folder now', hint: extAllRoots().map(r=>r.name).join(', '), action: ()=>extSync(true).catch(e=>extAlert('Sync failed: ' + ((e && e.message) || e))) },
                          ...extAllRoots().map(r => ({ id:'ext-unlink-'+r.id, icon:'&#128279;', label: extAllRoots().length > 1 ? 'Unlink notes folder \u201c'+r.name+'\u201d' : 'Unlink notes folder', hint:'keeps files on disk', action: ()=>extUnlinkOne(r.id) }))] : [])
     ] : []),
     { id:'quick-backup', icon:'&#128190;', label:'Save backup now', hint: authMode === 'passcode' ? 'uses your shelf passcode' : 'no passcode: plain file', action: ()=>quickBackup() },
@@ -11374,27 +11374,69 @@ async function extSyncRoot(root, interactive){
 }
 // All linked folders, one after the other. Permission is asked for every folder first, while the tap that started
 // the sync is still fresh (a browser may refuse a later prompt); a folder that is not allowed is skipped, not unlinked.
+// v1.88.2: progress and the result are also shown in a small banner, not only in a dialog. A browser can silently
+// suppress repeated alert() boxes ("prevent this page from creating more dialogs"), which made a manual sync look as
+// if nothing had happened. A permission request that nobody answers no longer waits for ever either.
+let extSayEl = null, extSayTimer = 0, EXT_PERM_WAIT_MS = 25000;
+function extSay(msg, ms){
+  if(!extSayEl){
+    extSayEl = document.createElement('div'); extSayEl.setAttribute('role', 'status');
+    Object.assign(extSayEl.style, { position:'fixed', left:'50%', bottom:'60px', transform:'translateX(-50%)', maxWidth:'88vw', background:'#222', color:'#fff', padding:'10px 16px', borderRadius:'10px', zIndex:'9999', fontSize:'14px', lineHeight:'1.4', whiteSpace:'pre-wrap', boxShadow:'0 4px 18px rgba(0,0,0,.35)', cursor:'pointer' });
+    extSayEl.addEventListener('click', () => extSayHide());
+    document.body.appendChild(extSayEl);
+  }
+  clearTimeout(extSayTimer); extSayEl.textContent = msg; extSayEl.style.display = 'block';
+  if(ms) extSayTimer = setTimeout(() => { if(extSayEl) extSayEl.style.display = 'none'; }, ms);
+}
+function extSayHide(){ clearTimeout(extSayTimer); if(extSayEl) extSayEl.style.display = 'none'; }
+function extAlert(msg){
+  const t0 = performance.now();
+  alert(msg);
+  if(performance.now() - t0 < 100) extSay(msg, 20000);   // it came back at once: the browser did not show the box
+}
 async function extSync(interactive){
-  if(!cryptoKey) return;
+  if(!cryptoKey){ if(interactive) extAlert('The shelf is locked. Unlock it first.'); return; }
   // v1.88.1: a manual sync must always say something. Before, a click while a background sync was still running (or had
   // never come back) did nothing at all, and a sync stuck for good blocked every later one until the app was reloaded.
   if(extSyncing){
     if(Date.now() - extSyncStart > 90000) extSyncing = false;
-    else { if(interactive) alert('A notes-folder sync is already running. Wait a moment, then try again.'); return; }
+    else { if(interactive) extAlert('A notes-folder sync is already running. Wait a moment, then try again.'); return; }
   }
   const roots = extAllRoots();
-  if(!roots.length){ if(interactive) alert('No notes folder is linked yet. Use "Change notes folder\u2026" (Ctrl+K) to pick one.'); return; }
+  if(!roots.length){ if(interactive) extAlert('No notes folder is linked yet. Use "Change notes folder\u2026" (Ctrl+K) to pick one.'); return; }
   const ready = [], msgs = [];
-  for(const root of roots){
-    let ok = false; try{ ok = await extPerm(interactive, root.handle); }catch(e){}
-    if(ok) ready.push(root); else if(interactive) msgs.push(`Notes folder \"${root.name}\": permission was not granted, skipped. Run Sync again to allow it.`);
+  let watchdog = 0;
+  if(interactive){
+    extSay('Syncing notes folder\u2026');
+    watchdog = setTimeout(() => extSay('Still working\u2026 If the browser is asking to allow access to the folder, answer it at the top of the window.'), 6000);
   }
-  if(!ready.length){ if(interactive && msgs.length) alert(msgs.join('\n\n')); return; }
-  extSyncing = true; extSyncStart = Date.now();
   try{
-    for(const root of ready){ const m = await extSyncRoot(root, interactive); if(m) msgs.push(m); }
-  } finally { extSyncing = false; }
-  if(interactive && msgs.length) alert(msgs.join('\n\n'));
+    for(const root of roots){
+      let st = '?';
+      try{ st = await root.handle.queryPermission({ mode:'readwrite' }); }catch(e){ st = 'error: ' + ((e && e.message) || e); }
+      if(interactive) extSay(`Notes folder \u201c${root.name}\u201d: access is "${st}"\u2026`);
+      let ok = false;
+      try{
+        ok = await Promise.race([extPerm(interactive, root.handle), new Promise(r => setTimeout(() => r('timeout'), EXT_PERM_WAIT_MS))]);
+      }catch(e){
+        if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: the permission check failed (${(e && e.message) || e}). Use "Change notes folder\u2026" to pick it again.`);
+        continue;
+      }
+      if(ok === 'timeout'){
+        if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: no answer to the permission request after ${Math.round(EXT_PERM_WAIT_MS / 1000)} seconds, skipped. Run Sync again and answer the prompt at the top of the window.`);
+        continue;
+      }
+      if(ok === true) ready.push(root);
+      else if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: permission was not granted (it is "${st}"), skipped. Run Sync again to allow it.`);
+    }
+    if(ready.length){
+      extSyncing = true; extSyncStart = Date.now();
+      try{
+        for(const root of ready){ if(interactive) extSay(`Reading \u201c${root.name}\u201d\u2026`); const m = await extSyncRoot(root, interactive); if(m) msgs.push(m); }
+      } finally { extSyncing = false; }
+    }
+  } finally { clearTimeout(watchdog); if(interactive) extSayHide(); }
+  if(interactive && msgs.length) extAlert(msgs.join('\n\n'));
 }
 // ============================================================================
 // v1.85.0 — Handwriting notebook ("sketch" items): ink with an S Pen / stylus.
