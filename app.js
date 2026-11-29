@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.88.3';
+const APP_VERSION = '1.88.4';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -11007,6 +11007,7 @@ function extSkipSet(){
 async function extWalk(dir, prefix, out, st){
   st = st || { dirs: 0, skip: extSkipSet(), tick: null };
   st.dirs++;
+  extSetStage('listing ' + (prefix || 'the top folder'));
   if(prefix.split('/').length > 13) return;   // 12 levels down is far beyond any notes folder
   let seen = 0;
   for await (const [name, h] of dir.entries()){
@@ -11262,7 +11263,7 @@ async function extSyncRoot(root, interactive){
   const n = { added:0, updated:0, moved:0, adopted:0, unlinked:0, removed:0 }, addedNames = [];
   let lastSay = 0;
   const say = txt => { if(interactive && Date.now() - lastSay > 150){ lastSay = Date.now(); extSay(txt + '\nTap this message to stop.'); } };
-  const step = (what, i, of) => { if(extCancel) throw Object.assign(new Error('Sync stopped.'), { extCancelled: true }); say(`${what} \u201c${root.name}\u201d: ${i}/${of}\u2026`); };
+  const step = (what, i, of, path) => { if(extCancel) throw Object.assign(new Error('Sync stopped.'), { extCancelled: true }); extSetStage(what + ' ' + (path || '')); say(`${what} \u201c${root.name}\u201d: ${i}/${of}\u2026`); };
   const rootTag = root.id === 'main' ? null : root.id, tagFld = rootTag ? { extRoot: rootTag } : {};
   let total = 0;
   try{
@@ -11276,7 +11277,7 @@ async function extSyncRoot(root, interactive){
     const fresh = [];
     let fi = 0;
     for(const f of files){
-      step('Reading', fi++, files.length);
+      step('Reading', fi++, files.length, f.path);
       const file = await f.handle.getFile(); const cur = byPath.get(f.path);
       if(cur){
         if(cur.extMtime !== file.lastModified){
@@ -11309,7 +11310,7 @@ async function extSyncRoot(root, interactive){
     const adoptPairs = extPairAdopt(cands, left);
     let ai = 0;
     for(const f of fresh){
-      step('Adding', ai++, fresh.length);
+      step('Adding', ai++, fresh.length, f.path);
       const o = pairs.get(f.path);
       if(o){                                   // renamed or moved
         const m = o.meta, upd = { extPath:f.path, extMtime:f.file.lastModified };
@@ -11336,7 +11337,7 @@ async function extSyncRoot(root, interactive){
     const pdfFresh = [];
     let pi = 0;
     for(const f of pdfFiles){
-      step('Checking PDFs in', pi++, pdfFiles.length);
+      step('Checking PDF', pi++, pdfFiles.length, f.path);
       const file = await f.handle.getFile(), cur = byPath.get(f.path);
       if(cur){
         if(cur.type === 'pdf' && cur.extMtime !== file.lastModified){
@@ -11349,7 +11350,7 @@ async function extSyncRoot(root, interactive){
     const baseOf = p=>p.split('/').pop().toLowerCase();
     let pj = 0;
     for(const f of pdfFresh){
-      step('Adding PDFs from', pj++, pdfFresh.length);
+      step('Adding PDF', pj++, pdfFresh.length, f.path);
       const sz = f.file.size;
       const hit = pdfOrphans.find(o=>!pdfUsed.has(o) && o.extSize === sz && baseOf(o.extPath) === baseOf(f.path))
                || pdfOrphans.find(o=>!pdfUsed.has(o) && o.extSize === sz && o.extMtime === f.file.lastModified);
@@ -11413,12 +11414,14 @@ async function extSyncRoot(root, interactive){
 // v1.88.2: progress and the result are also shown in a small banner, not only in a dialog. A browser can silently
 // suppress repeated alert() boxes ("prevent this page from creating more dialogs"), which made a manual sync look as
 // if nothing had happened. A permission request that nobody answers no longer waits for ever either.
-let extSayEl = null, extSayTimer = 0, EXT_PERM_WAIT_MS = 25000;
+let extSayEl = null, extSayTimer = 0, EXT_PERM_WAIT_MS = 25000, EXT_QUERY_WAIT_MS = 8000, EXT_STALL_MS = 5000;
+let extAbortFn = null, extStage = '', extStageAt = 0, extStartAt = 0;
+function extSetStage(t){ extStage = t; extStageAt = Date.now(); }
 function extSay(msg, ms){
   if(!extSayEl){
     extSayEl = document.createElement('div'); extSayEl.setAttribute('role', 'status');
     Object.assign(extSayEl.style, { position:'fixed', left:'50%', bottom:'60px', transform:'translateX(-50%)', maxWidth:'88vw', background:'#222', color:'#fff', padding:'10px 16px', borderRadius:'10px', zIndex:'9999', fontSize:'14px', lineHeight:'1.4', whiteSpace:'pre-wrap', boxShadow:'0 4px 18px rgba(0,0,0,.35)', cursor:'pointer' });
-    extSayEl.addEventListener('click', () => { if(extSyncing){ extCancel = true; extSay('Stopping\u2026'); } else extSayHide(); });
+    extSayEl.addEventListener('click', () => { if(extAbortFn){ extCancel = true; extAbortFn(); extSay('Stopping\u2026'); } else extSayHide(); });
     document.body.appendChild(extSayEl);
   }
   clearTimeout(extSayTimer); extSayEl.textContent = msg; extSayEl.style.display = 'block';
@@ -11441,23 +11444,34 @@ async function extSync(interactive){
   const roots = extAllRoots();
   if(!roots.length){ if(interactive) extAlert('No notes folder is linked yet. Use "Change notes folder\u2026" (Ctrl+K) to pick one.'); return; }
   const ready = [], msgs = [];
-  let watchdog = 0;
+  // v1.88.4: every step that waits on the browser / the disk can be given up on: tapping the banner stops the sync at ANY
+  // point (even inside a call that never returns), and when a step stalls the banner names it ("listing Ai APP/").
+  let watchdog = 0, stopped = false;
+  const aborted = new Promise(r => { extAbortFn = () => { stopped = true; r('aborted'); }; });
+  const guard = p => Promise.race([p, aborted]);
+  extCancel = false; extStartAt = Date.now(); extSetStage('starting');
   if(interactive){
-    extSay('Syncing notes folder\u2026');
-    watchdog = setTimeout(() => extSay('Still working\u2026 If the browser is asking to allow access to the folder, answer it at the top of the window.'), 6000);
+    extSay('Syncing notes folder\u2026\nTap this message to stop.');
+    watchdog = setInterval(() => { if(Date.now() - extStageAt > EXT_STALL_MS) extSay(`Still on: ${extStage} (${Math.round((Date.now() - extStartAt) / 1000)} s)\nIf the browser is asking to allow access to the folder, answer it at the top of the window.\nTap this message to stop.`); }, Math.max(50, EXT_STALL_MS / 2));
   }
   try{
     for(const root of roots){
+      if(stopped) break;
       let st = '?';
-      try{ st = await root.handle.queryPermission({ mode:'readwrite' }); }catch(e){ st = 'error: ' + ((e && e.message) || e); }
-      if(interactive) extSay(`Notes folder \u201c${root.name}\u201d: access is "${st}"\u2026`);
+      extSetStage(`checking access to \u201c${root.name}\u201d`);
+      try{ st = await guard(Promise.race([root.handle.queryPermission({ mode:'readwrite' }), new Promise(r => setTimeout(() => r('no answer'), EXT_QUERY_WAIT_MS))])); }
+      catch(e){ st = 'error: ' + ((e && e.message) || e); }
+      if(st === 'aborted') break;
+      if(interactive) extSay(`Notes folder \u201c${root.name}\u201d: access is "${st}"\u2026\nTap this message to stop.`);
+      extSetStage(`asking for access to \u201c${root.name}\u201d (${st})`);
       let ok = false;
       try{
-        ok = await Promise.race([extPerm(interactive, root.handle), new Promise(r => setTimeout(() => r('timeout'), EXT_PERM_WAIT_MS))]);
+        ok = await guard(Promise.race([extPerm(interactive, root.handle), new Promise(r => setTimeout(() => r('timeout'), EXT_PERM_WAIT_MS))]));
       }catch(e){
         if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: the permission check failed (${(e && e.message) || e}). Use "Change notes folder\u2026" to pick it again.`);
         continue;
       }
+      if(ok === 'aborted') break;
       if(ok === 'timeout'){
         if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: no answer to the permission request after ${Math.round(EXT_PERM_WAIT_MS / 1000)} seconds, skipped. Run Sync again and answer the prompt at the top of the window.`);
         continue;
@@ -11465,13 +11479,20 @@ async function extSync(interactive){
       if(ok === true) ready.push(root);
       else if(interactive) msgs.push(`Notes folder \u201c${root.name}\u201d: permission was not granted (it is "${st}"), skipped. Run Sync again to allow it.`);
     }
-    if(ready.length){
-      extSyncing = true; extSyncStart = Date.now(); extCancel = false;
+    if(ready.length && !stopped){
+      extSyncing = true; extSyncStart = Date.now();
       try{
-        for(const root of ready){ if(interactive) extSay(`Reading \u201c${root.name}\u201d\u2026`); const m = await extSyncRoot(root, interactive); if(m) msgs.push(m); }
+        for(const root of ready){
+          if(stopped) break;
+          if(interactive) extSay(`Reading \u201c${root.name}\u201d\u2026\nTap this message to stop.`);
+          const m = await guard(extSyncRoot(root, interactive));
+          if(m === 'aborted') break;
+          if(m) msgs.push(m);
+        }
       } finally { extSyncing = false; }
     }
-  } finally { clearTimeout(watchdog); if(interactive) extSayHide(); }
+    if(stopped && interactive) msgs.push(`Sync stopped at: ${extStage}. Whatever was already read was kept.`);
+  } finally { clearInterval(watchdog); extAbortFn = null; extCancel = stopped; if(interactive) extSayHide(); }
   if(interactive && msgs.length) extAlert(msgs.join('\n\n'));
 }
 // ============================================================================
