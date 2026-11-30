@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.88.5';
+const APP_VERSION = '1.89.0';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -11594,14 +11594,15 @@ function skCleanDoc(raw){
       for(const m of srcI){
         if(!m || typeof m.id !== 'string' || !Object.prototype.hasOwnProperty.call(d.imgs, m.id)) continue;
         if(![m.x, m.y, m.w, m.h].every(Number.isFinite)) continue;
-        pics.push({ id: m.id, x: cl(m.x, -2000, d.pw * 3), y: cl(m.y, -2000, d.ph * 3), w: cl(m.w, 10, d.pw * 3), h: cl(m.h, 10, d.pw * 3) });
+        pics.push({ id: m.id, x: cl(m.x, -2000, d.pw * 3), y: cl(m.y, -2000, d.ph * 3), w: cl(m.w, 10, d.pw * 3), h: cl(m.h, 10, d.pw * 3), ...((typeof m.cap === 'string' && m.cap.trim()) ? { cap: m.cap.slice(0, 200) } : {}) });
       }
       const cards = [], srcC = pg && Array.isArray(pg.c) ? pg.c.slice(0, 300) : [];
       for(const c of srcC){
         if(!c || !Number.isFinite(c.x) || !Number.isFinite(c.y)) continue;
         const n = typeof c.n === 'string' ? c.n.slice(0, 120) : '', a = typeof c.a === 'string' ? c.a.slice(0, 300) : '', m = typeof c.m === 'string' ? c.m.slice(0, 300) : '';
-        if(!n.trim() && !a.trim()) continue;
-        cards.push({ x: cl(c.x, -100, d.pw + 100), y: cl(c.y, -100, d.ph + 100), k: Object.prototype.hasOwnProperty.call(SK_KINDS, c.k) ? c.k : 'other', n, a, m });
+        const u = (typeof c.u === 'string' && /^https:\/\/[^\s]{4,480}$/i.test(c.u)) ? c.u : '';   // only https links
+        if(!n.trim() && !a.trim() && !u) continue;
+        cards.push({ x: cl(c.x, -100, d.pw + 100), y: cl(c.y, -100, d.ph + 100), k: Object.prototype.hasOwnProperty.call(SK_KINDS, c.k) ? c.k : 'other', n, a, m, ...(u ? { u } : {}) });
       }
       const label = (pg && typeof pg.d === 'string') ? pg.d.slice(0, 60) : '';
       const tpl = (pg && typeof pg.p === 'string' && Object.prototype.hasOwnProperty.call(SK_TPLS, pg.p)) ? pg.p : '';
@@ -11875,7 +11876,7 @@ function skBarHTML(){
   const bgOpts = Object.keys(SK_BGS).map(k => `<option value="${k}"${s.doc.bg === k ? ' selected' : ''}>${SK_BGS[k]}</option>`).join('');
   return `<div class="sk-grp">${tool('pen', '&#10002;&#xFE0E;')}${tool('mk', '&#9998;&#xFE0E;')}${tool('hl', '&#9644;&#xFE0E;')}${tool('tx', '<b class="sk-T">T</b>')}${tool('im', '&#10021;&#xFE0E;')}${tool('pl', '&#128205;&#xFE0E;')}${tool('er', '&#9003;&#xFE0E;')}</div>`
     + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skPickCamera" title="Take a photo and put it on the page" aria-label="Camera">&#128247;&#xFE0E;<small>Camera</small></button><button type="button" class="sk-b" data-on-click="skPickGallery" title="Put a photo from your gallery on the page" aria-label="Photo">&#128444;&#xFE0E;<small>Photo</small></button><button type="button" class="sk-b" data-on-click="skStickers" title="Add a sticker (plane, hotel, food, weather...)" aria-label="Sticker">&#9733;&#xFE0E;<small>Sticker</small></button>`
-    + (t === 'im' ? `<button type="button" class="sk-b" data-on-click="skRotateImg" title="Turn the selected picture 90 degrees">&#10227;&#xFE0E;<small>Turn</small></button><button type="button" class="sk-b" data-on-click="skFitImg" title="Make the selected picture fill the page width">&#8644;&#xFE0E;<small>Fit</small></button><button type="button" class="sk-b" data-on-click="skDelImg" title="Delete the selected picture (Delete key)">&#128465;&#xFE0E;<small>Delete</small></button>` : '')
+    + (t === 'im' ? `<button type="button" class="sk-b" data-on-click="skImgCaption" title="Edit or remove the caption under the selected photo">&#9998;&#xFE0E;<small>Caption</small></button><button type="button" class="sk-b" data-on-click="skRotateImg" title="Turn the selected picture 90 degrees">&#10227;&#xFE0E;<small>Turn</small></button><button type="button" class="sk-b" data-on-click="skFitImg" title="Make the selected picture fill the page width">&#8644;&#xFE0E;<small>Fit</small></button><button type="button" class="sk-b" data-on-click="skDelImg" title="Delete the selected picture (Delete key)">&#128465;&#xFE0E;<small>Delete</small></button>` : '')
     + `</div>`
     + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skDayLabel" title="Set a day label (Day 3 · 11/30) at the top of this page" aria-label="Day label">&#128197;&#xFE0E;<small>Day</small></button><select data-on-change="skAddTemplate" data-args-change='["$el"]' aria-label="Add a template page"><option value="">Template page&hellip;</option><option value="blank">Blank page</option>${Object.keys(SK_TPLS).map(k => `<option value="${k}">${SK_TPLS[k]}</option>`).join('')}</select>`
     + `<button type="button" class="sk-b${s.stamp !== 'off' ? ' on' : ''}" data-on-click="skCycleStamp" title="Stamp new photos with their date (and GPS position) taken from the photo. Off by default." aria-label="Photo stamp">&#128339;&#xFE0E;<small>Stamp: ${s.stamp === 'off' ? 'off' : s.stamp === 'date' ? 'date' : 'date+GPS'}</small></button></div>`
@@ -12529,7 +12530,20 @@ function skDrawImgs(ctx, doc, pi, s){
     const img = skGetImg(doc, im.id);
     if(img) ctx.drawImage(img, im.x * s, im.y * s, im.w * s, im.h * s);
     else { ctx.save(); ctx.fillStyle = '#e6e6e6'; ctx.fillRect(im.x * s, im.y * s, im.w * s, im.h * s); ctx.restore(); }
+    if(im.cap) skDrawCap(ctx, doc, im, s);
   }
+}
+// The caption belongs to the picture: it sits under it (or, at the page bottom, on a band inside it), scales with its width.
+function skDrawCap(ctx, doc, im, s){
+  const lines = im.cap.split('\n'), f = Math.max(14, Math.min(40, im.w * 0.032)), lh = f * 1.3, h = lines.length * lh;
+  ctx.save(); ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.font = (f * s) + 'px ' + SK_FONT;
+  if(im.y + im.h + 6 + h <= doc.ph - 2){
+    ctx.fillStyle = '#555555'; lines.forEach((ln, i) => ctx.fillText(ln, im.x * s, (im.y + im.h + 6 + lh * (i + 0.5)) * s));
+  } else {
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(im.x * s, (im.y + im.h - h - 8) * s, im.w * s, (h + 8) * s);
+    ctx.fillStyle = '#ffffff'; lines.forEach((ln, i) => ctx.fillText(ln, (im.x + 8) * s, (im.y + im.h - h - 4 + lh * (i + 0.5)) * s));
+  }
+  ctx.restore();
 }
 function skDrawSel(ctx, im, s){   // frame + corner handle round the picture being moved / resized (never exported)
   const bs = sk ? s / (sk.k0 * sk.zoom) : 1;   // canvas pixels per css pixel
@@ -12627,11 +12641,10 @@ async function skInsertImage(pic){
   if(ih > s.doc.ph * 0.8){ ih = s.doc.ph * 0.8; iw = ih * pic.w / pic.h; }
   const k = s.doc.pw / (parseFloat(el.style.width) || el.clientWidth || 1);
   const top = Math.max(0, s.scroller.getBoundingClientRect().top - el.getBoundingClientRect().top) * k;   // appears where you are looking
-  const obj = { id, x: (s.doc.pw - iw) / 2, y: Math.max(20, Math.min(s.doc.ph - ih - 20, top + 30)), w: iw, h: ih };
+  const stamp = skStampText(pic.meta, s.stamp);   // the stamp is the picture's caption, so it follows every move / resize
+  const obj = { id, x: (s.doc.pw - iw) / 2, y: Math.max(20, Math.min(s.doc.ph - ih - 20, top + 30)), w: iw, h: ih, ...(stamp ? { cap: stamp } : {}) };
   skPushUndo();
   s.doc.pages[pi].i.push(obj);
-  const stamp = skStampText(pic.meta, s.stamp);
-  if(stamp) skAddStampText(obj, pi, stamp);
   if(s.tool !== 'im'){ s.tool = 'im'; skRefreshBar(); skCfgSave(); }
   skSelect(obj, pi);
   skRenderPageNow(pi);
@@ -12663,7 +12676,7 @@ function skFitImg(){   // full page width
   const s = sk, m = s && s.selImg; if(!m || s.cur) return;
   const arr = s.doc.pages[s.selPi].i, i = arr.indexOf(m); if(i < 0) return;
   skPushUndo();
-  const w = s.doc.pw - 40, nm = { id: m.id, x: 20, y: m.y, w, h: w * m.h / m.w };
+  const w = s.doc.pw - 40, nm = { id: m.id, x: 20, y: m.y, w, h: w * m.h / m.w, ...(m.cap ? { cap: m.cap } : {}) };
   arr[i] = nm; s.selImg = nm;
   skRenderPageNow(s.selPi); skDirty();
 }
@@ -12680,7 +12693,7 @@ async function skRotateImg(){
     const id = skNewImgId(); s.doc.imgs[id] = url; await skLoadImg(id, url);
     const arr = s.doc.pages[pi].i, i = arr.indexOf(m); if(i < 0 || sk !== s) return;
     skPushUndo();
-    const cx = m.x + m.w / 2, cy = m.y + m.h / 2, nm = { id, x: cx - m.h / 2, y: cy - m.w / 2, w: m.h, h: m.w };
+    const cx = m.x + m.w / 2, cy = m.y + m.h / 2, nm = { id, x: cx - m.h / 2, y: cy - m.w / 2, w: m.h, h: m.w, ...(m.cap ? { cap: m.cap } : {}) };
     arr[i] = nm; s.selImg = nm;
     skRenderPageNow(pi); skDirty();
   }catch(err){ alert("Couldn't turn the picture: " + ((err && err.message) || 'unknown error')); }
@@ -12727,14 +12740,14 @@ function skDrawCard(ctx, c, s){
   ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(cx, cy, X(10), 0, Math.PI * 2); ctx.fill();
   const tx = X(c.x + 88), maxW = b.w - 88 - 18;
   ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
-  ctx.fillStyle = '#1d1d1d'; ctx.font = '600 ' + X(30) + 'px ' + SK_FONT; ctx.fillText(skFit(c.n || c.a, 30, maxW, '600'), tx, X(c.y + 34));
+  ctx.fillStyle = '#1d1d1d'; ctx.font = '600 ' + X(30) + 'px ' + SK_FONT; ctx.fillText(skFit(c.n || c.a || skHostOf(c.u), 30, maxW, '600'), tx, X(c.y + 34));
   ctx.font = X(22) + 'px ' + SK_FONT;
-  ctx.fillStyle = '#5a5a5a'; if(c.n && c.a) ctx.fillText(skFit(c.a, 22, maxW), tx, X(c.y + 68));
+  ctx.fillStyle = '#5a5a5a'; { const sub = c.a || (c.u ? skHostOf(c.u) : ''); if(c.n && sub) ctx.fillText(skFit(sub, 22, maxW), tx, X(c.y + 68)); }
   if(c.m){ ctx.fillStyle = '#333333'; ctx.fillText(skFit(c.m, 22, maxW), tx, X(c.y + 98)); }
   const bt = skCardBtns(c);
   ctx.fillStyle = '#185FA5'; skRR(ctx, X(bt.open.x), X(bt.open.y), X(bt.open.w), X(bt.open.h), X(12)); ctx.fill();
   ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center'; ctx.font = '500 ' + X(24) + 'px ' + SK_FONT;
-  ctx.fillText('Open in Google Maps', X(bt.open.x + bt.open.w / 2), X(bt.open.y + bt.open.h / 2));
+  ctx.fillText(skOpenLabel(c), X(bt.open.x + bt.open.w / 2), X(bt.open.y + bt.open.h / 2));
   ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#85B7EB'; ctx.lineWidth = Math.max(1, s * 1.5);
   skRR(ctx, X(bt.copy.x), X(bt.copy.y), X(bt.copy.w), X(bt.copy.h), X(12)); ctx.fill(); ctx.stroke();
   ctx.fillStyle = '#0C447C'; ctx.fillText('Copy', X(bt.copy.x + bt.copy.w / 2), X(bt.copy.y + bt.copy.h / 2));
@@ -12750,10 +12763,14 @@ function skCardBtn(c, x, y){
   for(const k of ['open', 'copy']){ const r = bt[k]; if(x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 4 && y <= r.y + r.h + 4) return k; }
   return null;
 }
-function skMapsUrl(c){ return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(((c.n || '') + ' ' + (c.a || '')).trim()); }
+function skHostOf(u){ try{ return new URL(u).hostname.replace(/^www\./, ''); }catch(e){ return ''; } }
+function skOpenLabel(c){ return (!c.u || /(^|\.)(google\.[a-z.]+|goo\.gl|g\.co)$/i.test(skHostOf(c.u))) ? 'Open in Google Maps' : 'Open link'; }
+// A card with a pasted link opens exactly that link (a Google Maps share link opens the Maps app / site on that place);
+// without one it opens a Maps search made from the name and address.
+function skMapsUrl(c){ return c.u || ('https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(((c.n || '') + ' ' + (c.a || '')).trim())); }
 function skOpenMaps(c){ try{ window.open(skMapsUrl(c), '_blank', 'noopener,noreferrer'); }catch(e){} }
 async function skCopyAddr(c){
-  const txt = c.a || c.n || '';
+  const txt = c.a || c.u || c.n || '';
   try{ await navigator.clipboard.writeText(txt); skStatus('Address copied'); }
   catch(e){ skStatus("Couldn't copy"); }
   setTimeout(() => { if(sk) skStatus(sk.dirty ? 'Unsaved\u2026' : ''); }, 2000);
@@ -12835,26 +12852,49 @@ function skPlaceDialog(pi, obj, x, y){
     title: obj ? 'Edit place' : 'New place',
     fields: [
       { label: 'Name', value: obj ? obj.n : '', max: 120, placeholder: 'e.g. Fushimi Inari Shrine' },
-      { label: 'Address (used to find it on the map)', value: obj ? obj.a : '', max: 300 },
+      { label: 'Address (optional)', value: obj ? obj.a : '', max: 300 },
+      { label: 'Google Maps link (optional): paste the share link here', value: obj ? (obj.u || '') : '', max: 500, placeholder: 'https://maps.app.goo.gl/\u2026' },
       { label: 'Note (optional)', value: obj ? obj.m : '', max: 300 },
       { label: 'Type', value: obj ? obj.k : 'sight', options: Object.keys(SK_KINDS).map(k => [k, SK_KINDS[k][0]]) }
     ],
     onOk: v => {
-      const n = v[0].trim(), a = v[1].trim(), m = v[2].trim(), k = SK_KINDS[v[3]] ? v[3] : 'other';
-      if(!n && !a) return;
+      // a link pasted into ANY box (e.g. "Hotel name https://maps.app.goo.gl/...") is lifted out and used as the link
+      let link = '';
+      const clean = [v[0], v[1], v[3], v[2]].map(t => { const m = /https:\/\/[^\s]+/i.exec(t); if(m && !link){ link = m[0].replace(/[),.;]+$/, ''); return t.replace(m[0], '').trim(); } return t.trim(); });
+      const n = clean[0], a = clean[1], m = clean[2], k = SK_KINDS[v[4]] ? v[4] : 'other';
+      const u = /^https:\/\/[^\s]{4,480}$/i.test(link) ? link : '';
+      if(v[2].trim() && !u) alert('That link was not used: only https:// links are accepted.');
+      if(!n && !a && !u) return;
       const arr = s.doc.pages[pi] && s.doc.pages[pi].c; if(!arr || sk !== s) return;
       if(obj){
         const i = arr.indexOf(obj); if(i < 0) return;
-        if(n === obj.n && a === obj.a && m === obj.m && k === obj.k) return;
-        skPushUndo(); arr[i] = { x: obj.x, y: obj.y, k, n, a, m };
+        if(n === obj.n && a === obj.a && m === obj.m && k === obj.k && u === (obj.u || '')) return;
+        skPushUndo(); arr[i] = { x: obj.x, y: obj.y, k, n, a, m, ...(u ? { u } : {}) };
       } else {
         skPushUndo();
-        arr.push({ x: Math.max(10, Math.min(s.doc.pw - SK_CARD_W - 10, x)), y: Math.max(10, Math.min(s.doc.ph - 210, y)), k, n, a, m });
+        arr.push({ x: Math.max(10, Math.min(s.doc.pw - SK_CARD_W - 10, x)), y: Math.max(10, Math.min(s.doc.ph - 210, y)), k, n, a, m, ...(u ? { u } : {}) });
       }
       skRenderPageNow(pi); skDirty();
     },
     onDelete: obj ? () => { const arr = s.doc.pages[pi].c, i = arr.indexOf(obj); if(i >= 0){ skPushUndo(); arr.splice(i, 1); skRenderPageNow(pi); skDirty(); } } : null,
     deleteLabel: 'Delete card'
+  });
+}
+function skImgCaption(){   // edit / remove the caption (or stamp) under the selected photo
+  const s = sk, m = s && s.selImg; if(!m || s.cur) return;
+  const pi = s.selPi, shown = (m.cap || '').replace(/\n/g, ' \u00b7 ');
+  const apply = t => {
+    const arr = s.doc.pages[pi].i, i = arr.indexOf(m); if(i < 0) return;
+    skPushUndo();
+    const nm = { id: m.id, x: m.x, y: m.y, w: m.w, h: m.h }; if(t) nm.cap = t;
+    arr[i] = nm; s.selImg = nm; skRenderPageNow(pi); skDirty();
+  };
+  skAsk({
+    title: 'Photo caption',
+    fields: [{ label: 'Shown under the photo; it moves and resizes with it', value: shown, max: 200 }],
+    onOk: v => { const t = v[0].trim(); if(t !== shown) apply(t); },
+    onDelete: m.cap ? () => apply('') : null,
+    deleteLabel: 'Remove caption'
   });
 }
 // ---- day label ----
@@ -13006,12 +13046,6 @@ function skStampText(meta, mode){
   if(mode === 'gps' && Number.isFinite(meta.lat) && Number.isFinite(meta.lon)) lines.push(Math.abs(meta.lat).toFixed(4) + '\u00b0 ' + (meta.lat >= 0 ? 'N' : 'S') + ', ' + Math.abs(meta.lon).toFixed(4) + '\u00b0 ' + (meta.lon >= 0 ? 'E' : 'W'));
   return lines.join('\n');
 }
-function skAddStampText(im, pi, text){   // part of the same undo step as the picture
-  const s = sk, h = text.split('\n').length * 1.3 * 22;
-  let y = im.y + im.h + 10;
-  if(y + h > s.doc.ph) y = Math.max(0, im.y - h - 10);
-  s.doc.pages[pi].t.push({ x: im.x, y, c: '#555555', f: 22, t: text });
-}
 function skCycleStamp(){
   const s = sk; if(!s) return;
   s.stamp = s.stamp === 'off' ? 'date' : s.stamp === 'date' ? 'gps' : 'off';
@@ -13156,7 +13190,7 @@ const UI_ACTIONS = Object.freeze({
   toggleStrikeAtSelection, undoDelete, undoEdit, undoTableChange, quickBackup,
   chooseSketchTemplate, skTool, skColor, skColorLive, skColorDone, skWidth, skUndo, skRedo, skToggleFinger, skSetBg, skAddPage, skDelPage, skZoomStep, skZoomFit, skExportPng, skExportPdf,
   skPickCamera, skPickGallery, skImgFiles, skRotateImg, skFitImg, skDelImg,
-  skStickers, skDayLabel, skCycleStamp, skAddTemplate
+  skStickers, skDayLabel, skCycleStamp, skAddTemplate, skImgCaption
 });
 (function installUiDispatcher(){
   const SELECTORS = {
