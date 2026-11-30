@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.89.0';
+const APP_VERSION = '1.89.1';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -11878,6 +11878,7 @@ function skBarHTML(){
     + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skPickCamera" title="Take a photo and put it on the page" aria-label="Camera">&#128247;&#xFE0E;<small>Camera</small></button><button type="button" class="sk-b" data-on-click="skPickGallery" title="Put a photo from your gallery on the page" aria-label="Photo">&#128444;&#xFE0E;<small>Photo</small></button><button type="button" class="sk-b" data-on-click="skStickers" title="Add a sticker (plane, hotel, food, weather...)" aria-label="Sticker">&#9733;&#xFE0E;<small>Sticker</small></button>`
     + (t === 'im' ? `<button type="button" class="sk-b" data-on-click="skImgCaption" title="Edit or remove the caption under the selected photo">&#9998;&#xFE0E;<small>Caption</small></button><button type="button" class="sk-b" data-on-click="skRotateImg" title="Turn the selected picture 90 degrees">&#10227;&#xFE0E;<small>Turn</small></button><button type="button" class="sk-b" data-on-click="skFitImg" title="Make the selected picture fill the page width">&#8644;&#xFE0E;<small>Fit</small></button><button type="button" class="sk-b" data-on-click="skDelImg" title="Delete the selected picture (Delete key)">&#128465;&#xFE0E;<small>Delete</small></button>` : '')
     + `</div>`
+    + (t === 'tx' ? `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skScript" data-arg-click="sup" title="Raise: turn the selected characters (or the number just before the cursor) into raised ones, like \u00b3\u00b2" aria-label="Superscript">x&sup2;<small>Raise</small></button><button type="button" class="sk-b" data-on-click="skScript" data-arg-click="sub" title="Lower: turn the selected characters (or the number just before the cursor) into lowered ones, like H\u2082O" aria-label="Subscript">x&#8322;<small>Lower</small></button><button type="button" class="sk-b" data-on-click="skScript" data-arg-click="norm" title="Back to normal characters" aria-label="Normal">x<small>Normal</small></button></div>` : '')
     + `<div class="sk-grp"><button type="button" class="sk-b" data-on-click="skDayLabel" title="Set a day label (Day 3 · 11/30) at the top of this page" aria-label="Day label">&#128197;&#xFE0E;<small>Day</small></button><select data-on-change="skAddTemplate" data-args-change='["$el"]' aria-label="Add a template page"><option value="">Template page&hellip;</option><option value="blank">Blank page</option>${Object.keys(SK_TPLS).map(k => `<option value="${k}">${SK_TPLS[k]}</option>`).join('')}</select>`
     + `<button type="button" class="sk-b${s.stamp !== 'off' ? ' on' : ''}" data-on-click="skCycleStamp" title="Stamp new photos with their date (and GPS position) taken from the photo. Off by default." aria-label="Photo stamp">&#128339;&#xFE0E;<small>Stamp: ${s.stamp === 'off' ? 'off' : s.stamp === 'date' ? 'date' : 'date+GPS'}</small></button></div>`
     + (er ? '' : `<div class="sk-grp">${pal.map(sw).join('')}${rec.map(sw).join('')}<label class="sk-sw sk-custom" title="Pick any colour"><input type="color" value="${cur}" data-on-input="skColorLive" data-args-input='["$el"]' data-on-change="skColorDone" data-args-change='["$el"]' aria-label="Custom ink colour"></label></div>`)
@@ -13064,6 +13065,34 @@ function skTouchOnObject(e){   // does a finger land on something the active too
   return s.tool === 'tx' ? !!skTextAt(pi, x, y) : !!skCardAt(pi, x, y);
 }
 
+// ---- superscript / subscript for typed text: real Unicode characters (³², ₂, ⁿ ...), so they survive copy / paste and export ----
+const SK_SUP_FROM = '0123456789+-=()abcdefghijklmnoprstuvwxyz', SK_SUP_TO = '\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b\u207c\u207d\u207e\u1d43\u1d47\u1d9c\u1d48\u1d49\u1da0\u1d4d\u02b0\u2071\u02b2\u1d4f\u02e1\u1d50\u207f\u1d52\u1d56\u02b3\u02e2\u1d57\u1d58\u1d5b\u02b7\u02e3\u02b8\u1dbb';
+const SK_SUB_FROM = '0123456789+-=()aehijklmnoprstuvx', SK_SUB_TO = '\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089\u208a\u208b\u208c\u208d\u208e\u2090\u2091\u2095\u1d62\u2c7c\u2096\u2097\u2098\u2099\u2092\u209a\u1d63\u209b\u209c\u1d64\u1d65\u2093';
+function skMapChar(ch, mode){
+  let base = ch, i = SK_SUP_TO.indexOf(ch);
+  if(i >= 0) base = SK_SUP_FROM[i]; else { i = SK_SUB_TO.indexOf(ch); if(i >= 0) base = SK_SUB_FROM[i]; }
+  if(mode === 'norm') return base;
+  const from = mode === 'sup' ? SK_SUP_FROM : SK_SUB_FROM, to = mode === 'sup' ? SK_SUP_TO : SK_SUB_TO, j = from.indexOf(base);
+  return j >= 0 ? to[j] : ch;
+}
+// Selected characters are converted; with nothing selected, the number (with its sign) just before the cursor is.
+function skScript(mode){
+  const s = sk, e = s && s.edit;
+  const say = t => { skStatus(t); setTimeout(() => { if(sk === s) skStatus(s.dirty ? 'Unsaved\u2026' : ''); }, 2500); };
+  if(!e){ say('Tap a text first, then select the characters to change'); return; }
+  const ta = e.ta, v = ta.value; let a = ta.selectionStart, b = ta.selectionEnd;
+  if(a === b){
+    const m = /[+\-]?[0-9]+$/.exec(v.slice(0, a));
+    if(!m){ say('Select the characters to change, or type the number first'); return; }
+    a -= m[0].length;
+  }
+  const out = Array.from(v.slice(a, b)).map(ch => skMapChar(ch, mode)).join('');
+  ta.value = v.slice(0, a) + out + v.slice(b);
+  ta.selectionStart = ta.selectionEnd = a + out.length;
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+  ta.focus();
+}
+
 // ---- export ----
 async function skExportPng(){
   const s = sk; if(!s) return;
@@ -13190,7 +13219,7 @@ const UI_ACTIONS = Object.freeze({
   toggleStrikeAtSelection, undoDelete, undoEdit, undoTableChange, quickBackup,
   chooseSketchTemplate, skTool, skColor, skColorLive, skColorDone, skWidth, skUndo, skRedo, skToggleFinger, skSetBg, skAddPage, skDelPage, skZoomStep, skZoomFit, skExportPng, skExportPdf,
   skPickCamera, skPickGallery, skImgFiles, skRotateImg, skFitImg, skDelImg,
-  skStickers, skDayLabel, skCycleStamp, skAddTemplate, skImgCaption
+  skStickers, skDayLabel, skCycleStamp, skAddTemplate, skImgCaption, skScript
 });
 (function installUiDispatcher(){
   const SELECTORS = {
