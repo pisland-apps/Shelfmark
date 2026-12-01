@@ -400,6 +400,9 @@
   .sk-page canvas{display:block;width:100%;height:100%;touch-action:none;}
   .sk-T{font:700 21px Georgia,serif;line-height:1;}
   .sk-tx{position:absolute;margin:0;padding:0;border:1px dashed #6a8ad4;outline:none;background:rgba(255,255,255,.55);resize:none;overflow:hidden;white-space:pre;line-height:1.3;font-family:system-ui,"Noto Sans","Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif;z-index:5;box-sizing:content-box;-webkit-user-select:text;user-select:text;touch-action:auto;}
+  .sk-ctx{position:fixed;z-index:2000;min-width:130px;background:var(--card,#fff);color:var(--ink,#222);border:1px solid var(--line,#ccc);border-radius:8px;box-shadow:0 6px 22px rgba(0,0,0,.28);padding:4px;display:flex;flex-direction:column;}
+  .sk-ctx button{background:none;border:none;text-align:left;padding:8px 12px;font:inherit;font-size:14px;color:inherit;border-radius:5px;cursor:pointer;}
+  .sk-ctx button:hover,.sk-ctx button:focus-visible{background:var(--paper2,#eee);outline:none;}
   .sk-dlg{position:fixed;inset:0;background:rgba(0,0,0,.38);display:flex;align-items:center;justify-content:center;z-index:60;padding:12px;}
   .sk-dlgbox{background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:16px 18px;width:min(440px,100%);max-height:92vh;overflow:auto;display:flex;flex-direction:column;gap:10px;box-shadow:0 8px 30px rgba(0,0,0,.35);}
   .sk-dlgbox h3{margin:0 0 4px;font-size:17px;}
@@ -857,6 +860,16 @@
      Short tables never reach the max-height, so they look exactly as before. */
   .md-table-wrap{overflow:auto;max-height:min(72vh,680px);margin:14px 0;}
   .mdbody .md-table-wrap table thead th{position:sticky;top:0;z-index:2;box-shadow:0 1px 0 var(--line);}
+  /* Parking a table anywhere (v1.90.0, see wireTableMove in app.js): the whole .mdblock is offset with left/top */
+  .mdblock.tbl-free{position:relative;width:fit-content;max-width:100%;z-index:3;}
+  .mdblock.tbl-dragging{z-index:6;cursor:grabbing;user-select:none;-webkit-user-select:none;}
+  .mdblock.tbl-dragging .md-table-wrap{box-shadow:0 8px 26px rgba(0,0,0,.28);background:var(--paper);}
+  .tbl-move{position:absolute;left:0;top:-18px;height:22px;display:flex;gap:4px;z-index:4;opacity:0;transition:opacity .12s;}
+  .mdblock:hover > .tbl-move,.mdblock.tbl-dragging > .tbl-move,.tbl-move:focus-within{opacity:1;}
+  @media (hover:none){ .tbl-move{opacity:.55;} }
+  .tbl-move button{background:var(--paper2);border:1px solid var(--line);border-radius:6px 6px 0 0;padding:0 8px;font-size:11px;line-height:20px;color:var(--ink-soft);font-family:inherit;cursor:pointer;white-space:nowrap;}
+  .tbl-move .tbl-grip{cursor:grab;touch-action:none;color:var(--ink);}
+  .tbl-move button:hover{background:var(--card);color:var(--ink);}
   /* Editing table cells in reading view (v1.38.0) */
   .mdbody td.tcell,.mdbody th.tcell{cursor:text;}
   @media (hover:hover) and (pointer:fine){ .mdbody .tcell:not(.editing):hover{background:var(--paper2);} }
@@ -1773,6 +1786,7 @@ columns: 分类 | 笔记
       <div class="md-table-wrap"><table><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ann</td><td>29</td></tr></tbody></table></div>
       <p><b>Merge cells:</b> tap a cell, then <b>Merge →</b> (join it with the cell on its right) or <b>Merge ↓</b> (with the cell below); <b>Unmerge</b> splits it again. Repeat to build bigger blocks. The neighbour has to line up exactly with the cell (same rows for →, same columns for ↓), only the top-left text is kept, and the header row can merge sideways but not down. In the note text a merged-away cell is written <code>&lt;&lt;</code> (merged into the cell on its left) or <code>^^</code> (merged into the cell above), so you can also type them yourself; other Markdown apps will show them as plain text.</p>
       <p><b>Formulas (like Excel):</b> a cell that starts with <code>=</code> is a formula and shows its result; tap it to see and edit the formula. <code>=B2*C2</code>, <code>=SUM(B2:B5)</code>, <code>=IF(D2&gt;100,"high","ok")</code>. Columns are letters and rows are numbers, with the header row as row 1 (so the first data cell of column A is A2); tap <b>A1</b> in the table bar to label every cell. The <b>ƒx</b> button inserts a function, or a quick SUM / AVERAGE / MIN / MAX / COUNT of the cells above or to the left. Many Excel functions work: SUM, AVERAGE, MIN, MAX, COUNT, ROUND, IF, IFS, AND, OR, IFERROR, SUMIF / COUNTIF / AVERAGEIF (and the …IFS versions), VLOOKUP, XLOOKUP, INDEX, MATCH, TEXT, CONCAT, TEXTJOIN, LEFT / RIGHT / MID, TODAY, DATE and more (all listed under ƒx). Numbers can be typed like <code>1,200</code>, <code>RM 12.50</code> or <code>15%</code>; dates written <code>2026-10-15</code> can be subtracted to count days. Mistakes show Excel codes such as #DIV/0!, #NAME? or #CIRC! (a formula that refers to itself). <code>B:B</code> means the whole column (a total in that column leaves itself out). <b>Format</b> sets a column's number format (0.00, RM#,##0.00, 0%, dates), alignment and width (<b>Fit</b> shrinks a column to its text; <b>Fit all columns</b>); <b>Sort ↑ ↓</b> sorts the rows by the open cell's column (total rows with a range formula stay in place). <b>Select</b> (or Shift+click) selects cells: <b>Copy / Cut / Paste</b> (Ctrl/⌘+C, X, V), <b>Fill ↓ →</b> and <b>Clear</b>; pasted formulas move their references like Excel. Text copied from Excel / Sheets and pasted into a cell fills the table from that cell on; <b>Copy table</b> in the table bar copies the whole table (results, not formulas) for pasting into Excel. In the note text a formula stays plain text, so other Markdown apps show the formula itself, not its result.</p>
+      <p><b>Move a table:</b> point at a table and drag the small <b>⠴ Move</b> tab on its top edge to park it anywhere, e.g. beside another table. It snaps to other tables' edges (hold Alt for free placing). <b>Keep gap</b> / <b>Fill gap</b> chooses whether the text below stays put or moves up, and <b>Reset</b> puts the table back. The place is saved as a small <code>{pos:x,y}</code> tag in the table's first header cell.</p>
       <details class="hc-more"><summary>More details</summary><p>In reading view you can edit a table without opening the editor: tap a cell and type. <b>Enter</b> starts a new line inside the cell; save with <b>Ctrl/⌘+Enter</b>, the <b>✓ Done</b> button, or by tapping elsewhere (<b>Esc</b> cancels, <b>Tab</b> moves to the next cell — in the last cell it adds a row). While a cell is open, the bar under the table adds or deletes a row or column. Use <code>\|</code> for a literal pipe inside a cell. A multi-line cell is stored as <code>line one&lt;br&gt;line two</code> — you can type <code>&lt;br&gt;</code> yourself in the note editor to get the same result.</p></details>
       </section>
       <section class="hcard hc-i"><div class="hc-title"><span class="hc-ic">🖼️</span>Images &amp; dividers</div>

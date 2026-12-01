@@ -8,8 +8,8 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.89.2';
-const APP_VERSION_DATE = '2026-11-28';
+const APP_VERSION = '1.90.0';
+const APP_VERSION_DATE = '2026-12-01';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
 
@@ -8518,13 +8518,13 @@ function tfPlainCell(html, store){
 // can't mangle =A1*B1*C1) into `store`, leaving a \u0003F<n>\u0003 token. tableToHtml turns each token into its result.
 function tfShieldTables(s, store){
   return s.split(/(\n{2,})/).map((blk, i)=>{
-    if(i % 2 || !(blk.includes('=') || blk.includes('{fmt:') || blk.includes('{w:')) || !looksLikeTable(blk)) return blk;
+    if(i % 2 || !(blk.includes('=') || blk.includes('{fmt:') || blk.includes('{w:') || blk.includes('{pos:')) || !looksLikeTable(blk)) return blk;
     let headerDone = false;
     return blk.split('\n').map(line=>{
       if(!line.includes('|')) return line;
       if(!headerDone && line.trim()){
         headerDone = true;   // column tags {fmt:..} {w:..} in the header row are set aside too
-        line = line.split(/(?<!\\)\|/).map(part=>part.replace(/\s*\{(fmt|w):([^}]*)\}/g, (m, k, v)=>{ store.push(k + ':' + v); return '\u0003M' + (store.length - 1) + '\u0003'; })).join('|');
+        line = line.split(/(?<!\\)\|/).map(part=>part.replace(/\s*\{(fmt|w|pos):([^}]*)\}/g, (m, k, v)=>{ store.push(k + ':' + v); return '\u0003M' + (store.length - 1) + '\u0003'; })).join('|');
       }
       return line.split(/(?<!\\)\|/).map(part=>{
         const m = /^(\s*)(=[\s\S]*?)(\s*)$/.exec(part);
@@ -8570,11 +8570,15 @@ function tableToHtml(block, fStore){
   // v1.72.0: column settings. Alignment = the separator row (:--- ---: :---:); number format and width = tags in
   // the header cell ("Price {fmt:RM#,##0.00} {w:fit}"), set aside by tfShieldTables as \u0003M<n>\u0003 tokens.
   const align = splitTableRow(lines[1]).map(x=>x.startsWith(':') && x.endsWith(':') && x.length > 1 ? 'c' : x.endsWith(':') ? 'r' : x.startsWith(':') ? 'l' : '');
-  const colFmt = [], colW = [];
+  const colFmt = [], colW = []; let tpos = '';
   grid[0] = grid[0].map((c, ci)=>c.replace(/\u0003M(\d+)\u0003/g, (m, i)=>{
     const t = unescapeHtml((fStore && fStore[+i]) || '');
-    const k = /^(fmt|w):([\s\S]*)$/.exec(t);
-    if(k){ if(k[1] === 'fmt'){ if(k[2].trim()) colFmt[ci] = k[2].trim(); } else if(k[2].trim()) colW[ci] = k[2].trim().toLowerCase(); }
+    const k = /^(fmt|w|pos):([\s\S]*)$/.exec(t);
+    if(k){
+      if(k[1] === 'pos'){ if(tblParsePos(k[2])) tpos = k[2].trim(); }   // v1.90.0: where the table was parked (see wireTableMove)
+      else if(k[1] === 'fmt'){ if(k[2].trim()) colFmt[ci] = k[2].trim(); }
+      else if(k[2].trim()) colW[ci] = k[2].trim().toLowerCase();
+    }
     return '';
   }).trim());
   // rendering runs on HTML-escaped text, where "<<" has become "&lt;&lt;"
@@ -8617,7 +8621,7 @@ function tableToHtml(block, fStore){
   const thead = `<tr>${rowHtml(0)}</tr>`;
   const tbody = grid.slice(1).map((_, i)=>`<tr>${rowHtml(i + 1)}</tr>`).join('');
   const tw = colW.some(x=>x) ? ' class="tw"' : '';
-  return `<div class="md-table-wrap"><table${tw}><thead>${thead}</thead><tbody>${tbody}</tbody></table></div>`;
+  return `<div class="md-table-wrap"${tpos ? ` data-pos="${tpos}"` : ''}><table${tw}><thead>${thead}</thead><tbody>${tbody}</tbody></table></div>`;
 }
 
 // minimal markdown renderer
@@ -10549,7 +10553,157 @@ function startTableCellEdit(td){
   range.selectNodeContents(td); range.collapse(false);
   const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
 }
+// ---- Move a table anywhere (v1.90.0) ----
+// In reading view every table has a small "Move" handle on its top edge (hover; always faintly visible on touch).
+// Drag it and the table can be parked anywhere in the note — e.g. beside another table. It snaps to the edges of
+// other tables (hold Alt to turn that off). The spot is kept in the note text as a tag in the table's first header
+// cell, like the column tags: "Name {pos:320,-140}" = 320 px right and 140 px up from where it would normally sit;
+// "{pos:320,-140,k}" = the same but the gap it left behind is kept (by default the text below moves up to fill it).
+// Drag far enough back to its normal place, or press Reset, and the tag is removed. Positions are clamped to the
+// reading column, so a table parked for a wide screen never ends up off-screen on a phone.
+const TBL_POS_RE = /^(-?\d{1,5}(?:\.\d+)?),(-?\d{1,5}(?:\.\d+)?)(,k)?$/;
+function tblParsePos(str){ const m = TBL_POS_RE.exec(String(str == null ? '' : str).trim()); return m ? { x: +m[1], y: +m[2], keep: !!m[3] } : null; }
+function tblPosStr(p){ return Math.round(p.x) + ',' + Math.round(p.y) + (p.keep ? ',k' : ''); }
+function tblBlockPos(block){ return { x: parseFloat(block.style.left) || 0, y: parseFloat(block.style.top) || 0, keep: !block.classList.contains('tbl-float') }; }
+function tblGap(block){   // "close the gap": the block takes no room in the text flow (its height is cancelled by a negative margin)
+  if(block._tblRO){ try{ block._tblRO.disconnect(); }catch(e){} block._tblRO = null; }
+  if(!block.classList.contains('tbl-float')){ block.style.marginBottom = ''; return; }
+  const set = ()=>{ block.style.marginBottom = (-block.offsetHeight) + 'px'; };
+  set();
+  if(typeof ResizeObserver === 'function'){ block._tblRO = new ResizeObserver(set); block._tblRO.observe(block); }
+}
+function tblApply(block, pos){   // pos = {x, y, keep} or null (back to normal)
+  if(!pos || (!pos.x && !pos.y)){
+    block.classList.remove('tbl-free', 'tbl-float');
+    block.style.left = block.style.top = '';
+    tblGap(block);
+    return;
+  }
+  block.classList.add('tbl-free');
+  block.classList.toggle('tbl-float', !pos.keep);
+  block.style.left = pos.x + 'px'; block.style.top = pos.y + 'px';
+  tblGap(block);
+}
+// Keep the table inside the reading column: returns the offsets limited so the block stays within .mdbody.
+function tblClamp(block, x, y){
+  const body = block.closest('.mdbody'); if(!body) return { x, y };
+  const br = body.getBoundingClientRect(), r = block.getBoundingClientRect(), cur = tblBlockPos(block);
+  const natL = r.left - cur.x, natT = r.top - cur.y;
+  const padL = parseFloat(getComputedStyle(body).paddingLeft) || 0;
+  const minX = br.left + padL - natL, maxX = br.right - natL - r.width;
+  const minY = br.top - natT, maxY = Math.max(0, br.bottom - natT - r.height);
+  return { x: Math.max(minX, Math.min(Math.max(minX, maxX), x)), y: Math.max(Math.min(minY, 0), Math.min(maxY, y)) };
+}
+function tblSnap(my, others){   // how far (dx, dy) to nudge a table at rect `my` so its edges meet a neighbour's
+  const GAP = 14, NEAR = 12;
+  let sx = 0, sy = 0, bx = NEAR, by = NEAR;
+  for(const o of others){
+    const vOver = my.top < o.bottom + 40 && my.bottom > o.top - 40, hOver = my.left < o.right + 40 && my.right > o.left - 40;
+    if(vOver) for(const [a, b] of [[my.left, o.right + GAP], [my.right, o.left - GAP], [my.left, o.left], [my.right, o.right]]){ const d = b - a; if(Math.abs(d) < bx){ bx = Math.abs(d); sx = d; } }
+    if(hOver) for(const [a, b] of [[my.top, o.top], [my.top, o.bottom + GAP], [my.bottom, o.top - GAP], [my.bottom, o.bottom]]){ const d = b - a; if(Math.abs(d) < by){ by = Math.abs(d); sy = d; } }
+  }
+  return { dx: sx, dy: sy };
+}
+async function tblSave(blockIdx, pos){   // write (or remove) the {pos:} tag in the table's first header cell
+  const model = readTableModel(blockIdx);
+  if(!model){ alert("Couldn't match this table to the note text, so it wasn't moved. Use the pencil button to edit the note as text."); return false; }
+  const matrix = [model.header, ...model.rows].map(r=>r.slice());
+  if(!matrix[0].length) matrix[0].push('');
+  matrix[0][0] = tfHeaderTag(matrix[0][0], 'pos', pos && (pos.x || pos.y) ? tblPosStr(pos) : '');
+  const newBlock = buildTableBlock(model, matrix, model.sep.slice());
+  if(newBlock === model.block) return true;
+  model.parts[blockIdx * 2] = newBlock;
+  const full = model.parts.join('');
+  try{
+    tableBusy = true;
+    await putNoteSlice(full);
+    curNoteRaw = full;
+    await rerenderNoteView();
+    return true;
+  }catch(err){
+    alert(isQuotaError(err) ? "Your device's storage is full, so the table couldn't be moved." : "Couldn't save the table's new place — please try again.");
+    return false;
+  }finally{ tableBusy = false; }
+}
+function tblStartDrag(e, block){
+  if(e.button !== undefined && e.button !== 0) return;
+  e.preventDefault(); e.stopPropagation();
+  if(tableEdit){ applyTableEdit(tableEdit, { type:'none' }); return; }   // first press just finishes the open cell
+  if(tableBusy) return;
+  clearTableSel();
+  const grip = e.currentTarget, idx = Number(block.dataset.idx);
+  try{ grip.setPointerCapture(e.pointerId); }catch(err){}
+  const sx = e.clientX, sy = e.clientY, wasFree = block.classList.contains('tbl-free');
+  const start = wasFree ? tblBlockPos(block) : { x: 0, y: 0, keep: false };   // a table that was never moved starts by closing its gap
+  let began = false, cl0 = null, others = [], last = { x: start.x, y: start.y };
+  const begin = ()=>{
+    began = true;
+    block.classList.add('tbl-free', 'tbl-dragging');
+    if(!wasFree){ block.classList.add('tbl-float'); tblGap(block); }
+    const r = block.getBoundingClientRect();
+    cl0 = { left: r.left, top: r.top, w: r.width, h: r.height };
+    others = [...document.querySelectorAll('#mdView .mdblock.tbl-free, #mdView .mdblock > .md-table-wrap')]
+      .map(el=>el.classList.contains('mdblock') ? el : el.parentElement).filter((b, i, a)=>b !== block && a.indexOf(b) === i)
+      .map(b=>b.getBoundingClientRect()).filter(r2=>r2.width > 0 && r2.height > 0);
+  };
+  const move = (ev)=>{
+    if(ev.pointerId !== e.pointerId) return;
+    const dx = ev.clientX - sx, dy = ev.clientY - sy;
+    if(!began){ if(Math.hypot(dx, dy) < 5) return; begin(); }
+    ev.preventDefault();
+    const r = block.getBoundingClientRect();
+    const natL = r.left - last.x, natT = r.top - last.y;       // where it would sit with no offset (follows page scrolling)
+    let x = cl0.left + dx - natL, y = cl0.top + dy - natT;
+    if(!ev.altKey){
+      const sn = tblSnap({ left: natL + x, top: natT + y, right: natL + x + r.width, bottom: natT + y + r.height }, others);
+      x += sn.dx; y += sn.dy;
+    }
+    const c = tblClamp(block, x, y);
+    last = { x: c.x, y: c.y };
+    block.style.left = c.x + 'px'; block.style.top = c.y + 'px';
+  };
+  const done = async (ev)=>{
+    if(ev.pointerId !== e.pointerId) return;
+    grip.removeEventListener('pointermove', move); grip.removeEventListener('pointerup', done); grip.removeEventListener('pointercancel', done);
+    try{ grip.releasePointerCapture(e.pointerId); }catch(err){}
+    block.classList.remove('tbl-dragging');
+    if(!began) return;
+    if(ev.type === 'pointercancel'){ tblApply(block, wasFree ? start : null); return; }   // (tblApply with no position = normal place)
+    const pos = { x: Math.round(last.x), y: Math.round(last.y), keep: start.keep };
+    if(Math.abs(pos.x) < 6 && Math.abs(pos.y) < 6){ pos.x = 0; pos.y = 0; }   // dropped (almost) back home
+    if(!await tblSave(idx, pos.x || pos.y ? pos : null)) tblApply(block, wasFree ? start : null);
+  };
+  grip.addEventListener('pointermove', move); grip.addEventListener('pointerup', done); grip.addEventListener('pointercancel', done);
+}
+function wireTableMove(container){
+  if(!container || !container.querySelectorAll) return;
+  container.querySelectorAll('.mdblock > .md-table-wrap').forEach(wrap=>{
+    const block = wrap.parentElement;
+    if(!block || block.dataset.idx == null || block.querySelector(':scope > .tbl-move')) return;
+    const pos = tblParsePos(wrap.dataset.pos), idx = Number(block.dataset.idx);
+    const bar = document.createElement('div');
+    bar.className = 'tbl-move';
+    const mk = (cls, label, title)=>{ const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = label; b.title = title; b.setAttribute('aria-label', title); bar.appendChild(b); return b; };
+    const grip = mk('tbl-grip', '\u2834 Move', 'Drag to park this table anywhere, e.g. beside another table (hold Alt to switch off snapping)');
+    grip.addEventListener('pointerdown', ev=>tblStartDrag(ev, block));
+    grip.addEventListener('click', ev=>ev.stopPropagation());
+    if(pos){
+      const gap = mk('tbl-gap', pos.keep ? 'Fill gap' : 'Keep gap', pos.keep ? 'The space this table left behind is kept. Tap to let the text below move up instead' : 'The text below has moved up into the space this table left. Tap to keep the empty space instead');
+      gap.addEventListener('click', async ev=>{ ev.stopPropagation(); if(tableEdit || tableBusy) return; await tblSave(idx, { x: pos.x, y: pos.y, keep: !pos.keep }); });
+      const rs = mk('tbl-reset', 'Reset', 'Put this table back in its normal place');
+      rs.addEventListener('click', async ev=>{ ev.stopPropagation(); if(tableEdit || tableBusy) return; await tblSave(idx, null); });
+    }
+    bar.addEventListener('click', ev=>ev.stopPropagation());
+    block.appendChild(bar);
+    if(pos){
+      tblApply(block, pos);
+      const c = tblClamp(block, pos.x, pos.y);   // a table parked on a wide screen is pulled back into a narrow one
+      if(c.x !== pos.x || c.y !== pos.y) tblApply(block, { x: c.x, y: c.y, keep: pos.keep });
+    }
+  });
+}
 function wireTableEdit(container){
+  wireTableMove(container);
   container.querySelectorAll('.md-table-wrap td, .md-table-wrap th').forEach(cell=>{
     cell.classList.add('tcell');
     // Shift+click (v1.72.0) extends a selection: keep the open cell focused so it is saved by the click, not by a blur
@@ -12121,7 +12275,10 @@ function skAttach(sc){
   sc.addEventListener('pointermove', skMove);
   sc.addEventListener('pointerup', skUp);
   sc.addEventListener('pointercancel', skUp);
-  sc.addEventListener('contextmenu', e => e.preventDefault());   // the S Pen button / a right click must not open a menu
+  sc.addEventListener('contextmenu', e => {   // the S Pen button / a right click on the page must not open a menu ...
+    if(e.target && e.target.closest && e.target.closest('.sk-tx')) return;   // ... but inside a text box (v1.90.0) the normal Cut / Copy / Paste / Select all menu is welcome
+    e.preventDefault();
+  });
   sc.addEventListener('scroll', skOnScroll, { passive: true });
   sc.addEventListener('wheel', e => {
     if(!e.ctrlKey || !sk) return;
@@ -12132,6 +12289,7 @@ function skAttach(sc){
 }
 function skDown(e){
   const s = sk; if(!s) return;
+  if(skCtxEl) skCloseCtx();
   if(e.target && e.target.closest && e.target.closest('.sk-tx')) return;   // typing / placing the caret in a text box
   if(s.edit) skCommitText();                                                // a tap anywhere else finishes the text
   const pt = e.pointerType || 'mouse';
@@ -12180,6 +12338,12 @@ function skBegin(e){
   const pt = e.pointerType || 'mouse';
   if(!pageEl.firstElementChild) skShowPage(pageEl);
   const cv = pageEl.firstElementChild; if(!cv) return;
+  if(pt === 'mouse' && e.button === 2 && s.tool === 'tx'){   // v1.90.0: right-click with the Text tool = Cut / Copy / Paste menu (not the eraser)
+    e.preventDefault();
+    const r = pageEl.getBoundingClientRect(), k = s.doc.pw / r.width, pi = Number(pageEl.dataset.i);
+    skTextRightClick(e.clientX, e.clientY, pi, (e.clientX - r.left) * k, (e.clientY - r.top) * k);
+    return;
+  }
   e.preventDefault();
   try{ s.scroller.setPointerCapture(e.pointerId); }catch(err){}
   const erase = s.tool === 'er' || ((pt === 'pen' || pt === 'mouse') && (e.buttons & 34) !== 0);   // pen side button / eraser end / right click
@@ -12493,6 +12657,73 @@ function skCommitText(){
   }
   skRenderPageNow(e.pi);
   if(changed) skDirty();
+}
+// ---- right-click menu for the Text tool (v1.90.0) ----
+// With a mouse, right-click used to erase ink whatever the tool; with the Text tool it now opens a small menu instead:
+// on a text = Edit / Copy / Cut / Delete, anywhere = Paste here. Inside an open text box the normal browser menu
+// (Cut / Copy / Paste / Select all) works as well. The pen's side button still erases.
+let skCtxEl = null;
+function skCtxKey(e){ if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); skCloseCtx(); } }
+function skCtxOutside(e){ if(skCtxEl && !skCtxEl.contains(e.target)) skCloseCtx(); }
+function skCloseCtx(){
+  if(skCtxEl){ skCtxEl.remove(); skCtxEl = null; }
+  document.removeEventListener('keydown', skCtxKey, true);
+  document.removeEventListener('pointerdown', skCtxOutside, true);
+  window.removeEventListener('blur', skCloseCtx);
+}
+function skCtxOpen(cx, cy, items){
+  skCloseCtx();
+  const m = document.createElement('div');
+  m.className = 'sk-ctx'; m.setAttribute('role', 'menu');
+  for(const it of items){
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = it.label; b.setAttribute('role', 'menuitem');
+    if(it.title) b.title = it.title;
+    b.addEventListener('click', ev => { ev.stopPropagation(); skCloseCtx(); it.fn(); });
+    m.appendChild(b);
+  }
+  m.addEventListener('contextmenu', ev => ev.preventDefault());
+  document.body.appendChild(m);
+  const w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = Math.max(4, Math.min(cx, window.innerWidth - w - 4)) + 'px';
+  m.style.top = Math.max(4, Math.min(cy, window.innerHeight - h - 4)) + 'px';
+  skCtxEl = m;
+  document.addEventListener('keydown', skCtxKey, true);
+  document.addEventListener('pointerdown', skCtxOutside, true);
+  window.addEventListener('blur', skCloseCtx);
+}
+function skTextRightClick(cx, cy, pi, x, y){
+  const hit = skTextAt(pi, x, y), items = [];
+  if(hit){
+    if(!hit.e) items.push({ label: 'Edit text', fn: () => skTextEdit(pi, hit, x, y) });
+    items.push({ label: 'Copy', title: 'Copy all of this text', fn: () => { skTextCopy(hit); } });
+    items.push({ label: 'Cut', title: 'Copy all of this text, then remove it from the page', fn: async () => { if(await skTextCopy(hit)) skTextRemove(pi, hit); } });
+    items.push({ label: 'Delete', fn: () => skTextRemove(pi, hit) });
+  }
+  items.push({ label: 'Paste here', title: 'Put the copied text on the page at this spot', fn: () => skTextPasteAt(pi, x, y) });
+  skCtxOpen(cx, cy, items);
+}
+async function skTextCopy(tx){
+  try{ await writeClipboardText(tx.t); return true; }catch(e){ return false; }
+}
+function skTextRemove(pi, obj){
+  const s = sk, page = s && s.doc.pages[pi], arr = page && page.t;
+  const i = arr ? arr.indexOf(obj) : -1;
+  if(i < 0) return;
+  skPushUndo(); arr.splice(i, 1);
+  skRenderPageNow(pi); skDirty();
+}
+async function skTextPasteAt(pi, x, y){
+  let t = '';
+  try{ t = await navigator.clipboard.readText(); }
+  catch(e){ alert('Your browser did not let the page read the clipboard. Tap with the Text tool to open a text box and press Ctrl+V there instead.'); return; }
+  t = String(t || '').replace(/\r\n?/g, '\n').replace(/\s+$/, '');
+  const s = sk, page = s && s.doc.pages[pi];
+  if(!t.trim() || !page) return;
+  const f = s.widths.tx;
+  skPushUndo();
+  page.t.push({ x, y: y - 0.65 * f, c: s.colors.tx, f, t: t.slice(0, 5000) });
+  skRenderPageNow(pi); skDirty();
 }
 function skTextTapAt(cx, cy){   // a finger tap with the Text tool
   const s = sk; if(!s) return;
