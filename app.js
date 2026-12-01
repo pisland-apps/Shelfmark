@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.89.1';
+const APP_VERSION = '1.89.2';
 const APP_VERSION_DATE = '2026-11-28';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -3472,6 +3472,7 @@ async function openReader(id){
           <button class="tool" data-on-click="toggleBoldAtSelection" title="Bold"><b>B</b></button>
           <button class="tool" data-on-click="toggleStrikeAtSelection" title="Strikethrough"><s>S</s></button>
           <button class="tool" data-on-click="toggleHighlightAtSelection" title="Highlight"><span class="tool-hl">A</span></button>
+          <button class="tool" data-on-click="scriptAtSelection" data-arg-click="sup" title="Raise: the selected characters, or the number just before the cursor, become raised characters (x&sup2;, &sup3;&sup2;ralts&#8313;&#8312;)">x&sup2;</button><button class="tool" data-on-click="scriptAtSelection" data-arg-click="sub" title="Lower: the selected characters, or the number just before the cursor, become lowered characters (H&#8322;O)">x&#8322;</button><button class="tool" data-on-click="scriptAtSelection" data-arg-click="norm" title="Back to normal characters">x</button>
           <button class="tool" id="styleMenuBtn" data-on-click="toggleStyleMenu" title="Small text, text colour, highlight colour for the selected text" aria-expanded="false"><span class="tool-ts"><span class="tool-ts-a">A</span><small>a</small></span></button>
           <button class="tool" data-on-click="toggleHeadingAtLine" title="Heading">H</button>
           <button class="tool" data-on-click="insertDivider" title="Insert divider">&#8213;</button>
@@ -7172,6 +7173,17 @@ function toggleWrapAtSelection(d, placeholder){
   }
 }
 function toggleStrikeAtSelection(){ toggleWrapAtSelection('~~', 'strikethrough'); }
+// v1.89.2: super- / subscript in notes. The selected characters, or with nothing selected the number (with its sign) just
+// before the cursor, become real Unicode characters (\u00b3\u00b2, H\u2082O, \u207f): they copy, search and export like any text.
+function scriptAtSelection(mode){
+  const ta = document.getElementById('mdEditArea'); if(!ta) return;
+  const v = ta.value; let a = ta.selectionStart, b = ta.selectionEnd;
+  if(a === b){ const m = /[+\-]?[0-9]+$/.exec(v.slice(0, a)); if(!m) return; a -= m[0].length; }
+  const sel = v.slice(a, b), out = Array.from(sel).map(ch => skMapChar(ch, mode)).join('');
+  if(out === sel) return;
+  noteReplaceRange(ta, a, b, out);
+  ta.setSelectionRange(a + out.length, a + out.length);
+}
 function toggleHighlightAtSelection(){ toggleWrapAtSelection('==', 'highlight'); }
 // ---- Text style menu (v1.65.0): small text, text colour, highlight colour ----
 // Writes {small:text} / {red:text} / {bg-yellow:text} / {ff8800:text} around the selection (see
@@ -10113,6 +10125,22 @@ function openTableCellAt(pos){
 }
 let tfShowAddr = false;   // "A1" button: label every cell with its address while editing
 // ƒx menu under the table bar: quick sums of the cells above / to the left, and every function (v1.71.0)
+// v1.89.2: the same for a table cell (selected characters, or the number just before the caret)
+function tableScriptInCell(td, mode){
+  if(document.activeElement !== td) td.focus();
+  const sel = window.getSelection();
+  if(!sel || !sel.rangeCount) return;
+  if(sel.isCollapsed){
+    const pre = document.createRange(); pre.selectNodeContents(td);
+    try{ pre.setEnd(sel.anchorNode, sel.anchorOffset); }catch(e){ return; }
+    const m = /[+\-]?[0-9]+$/.exec(pre.toString());
+    if(!m || typeof sel.modify !== 'function') return;
+    for(let i = 0; i < m[0].length; i++) sel.modify('extend', 'backward', 'character');
+  }
+  const txt = sel.toString(); if(!txt) return;
+  const out = Array.from(txt).map(ch => skMapChar(ch, mode)).join('');
+  if(out !== txt) tfInsertInCell(td, out, false);
+}
 function tfInsertInCell(td, text, replaceAll){
   td.focus();
   const sel = window.getSelection();
@@ -10496,6 +10524,9 @@ function startTableCellEdit(td){
   addBtn('Sort \u2193', false, ()=>applyTableEdit(edit, { type:'sort', dir:'desc' }), 'Sort the rows by this column, Z\u2192A / large\u2192small');
   addBtn('Select', false, ()=>applyTableEdit(edit, { type:'select' }), 'Select cells to copy, cut, paste, fill or clear (Shift+click on a computer)');
   const aBtn = addBtn('A1', false, ()=>{ tfShowAddr = !tfShowAddr; syncAddr(); }, 'Show every cell\'s address (A1, B2...) while editing');
+  addBtn('x\u00b2', false, ()=>tableScriptInCell(td, 'sup'), 'Raise: the selected characters, or the number just before the cursor, become raised characters (\u00b3\u00b2)');
+  addBtn('x\u2082', false, ()=>tableScriptInCell(td, 'sub'), 'Lower: the selected characters, or the number just before the cursor, become lowered characters (H\u2082O)');
+  addBtn('x', false, ()=>tableScriptInCell(td, 'norm'), 'Back to normal characters');
   addBtn('Copy table', false, async (b)=>{
     const mdl = readTableModel(edit.blockIdx);
     if(!mdl) return;
@@ -13219,7 +13250,7 @@ const UI_ACTIONS = Object.freeze({
   toggleStrikeAtSelection, undoDelete, undoEdit, undoTableChange, quickBackup,
   chooseSketchTemplate, skTool, skColor, skColorLive, skColorDone, skWidth, skUndo, skRedo, skToggleFinger, skSetBg, skAddPage, skDelPage, skZoomStep, skZoomFit, skExportPng, skExportPdf,
   skPickCamera, skPickGallery, skImgFiles, skRotateImg, skFitImg, skDelImg,
-  skStickers, skDayLabel, skCycleStamp, skAddTemplate, skImgCaption, skScript
+  skStickers, skDayLabel, skCycleStamp, skAddTemplate, skImgCaption, skScript, scriptAtSelection
 });
 (function installUiDispatcher(){
   const SELECTORS = {
