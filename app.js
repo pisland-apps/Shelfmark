@@ -8,7 +8,7 @@
 // actual cached build can silently drift apart. See CACHE_VERSION's comment
 // in service-worker.js, and the deploy checklist in README.md.
 // ============================================================================
-const APP_VERSION = '1.90.0';
+const APP_VERSION = '1.90.1';
 const APP_VERSION_DATE = '2026-12-01';
 
 document.getElementById('versionBadge').textContent = 'v' + APP_VERSION + ' · ' + APP_VERSION_DATE;
@@ -5322,8 +5322,19 @@ function restoreReadingSpot(spot){
   if(!rc || !spot) return;
   if(spot.idx != null){
     const mdv = document.getElementById('mdView');
-    let el = mdv.querySelector('.mdblock[data-idx="' + spot.idx + '"]');
-    if(!el){ const all = mdv.querySelectorAll('.mdblock'); el = all[all.length - 1] || null; }   // the note got shorter
+    // v1.90.1: a paragraph number can have no block of its own — blank lines INSIDE a ``` code block count as
+    // paragraphs in the editor but the reader draws the whole fence as one block. A caret in such a spot used to
+    // fall through to the LAST block (Save "jumped to the bottom"). Now: the nearest block at or before it
+    // (the code block itself), else the first one after it; the last block only if the note got shorter.
+    const all = Array.from(mdv.querySelectorAll('.mdblock'));
+    let el = null, best = -1, next = null, nextIdx = Infinity;
+    for(const b of all){
+      const n = Number(b.dataset.idx);
+      if(!Number.isFinite(n)) continue;
+      if(n <= spot.idx && n > best){ best = n; el = b; }
+      else if(n > spot.idx && n < nextIdx){ nextIdx = n; next = b; }
+    }
+    if(!el) el = next || all[all.length - 1] || null;
     if(el && typeof el.scrollIntoView === 'function'){
       try{ revealBlock(el); }catch(e){}
       el.scrollIntoView({ block: el.offsetHeight > rc.clientHeight ? 'start' : 'center' });
